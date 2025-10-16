@@ -1,6 +1,6 @@
 This repository contains code for the following two papers:
 -  Nikhil Vanjani, Pratik Soni, Sri Aravinda Krishnan Thyagarajan (2024). Functional Adaptor Signatures: Beyond All-or-Nothing Blockchain-based Payments. **In ACM CCS, 2024**. Paper link: https://eprint.iacr.org/2024/1523. 
--  Nikhil Vanjani, Garrett Greiner, Sri Aravinda Krishnan Thyagarajan, Pratik Soni (2025). New Constructions of Functional Adaptor Signatures: Broader Functions and Improved Efficiency. **In Submission**. Paper link: https://drive.google.com/drive/folders/1w_DcaVSGQQC-47inJmYHgHr2KhBZ4-yq?usp=sharing.
+-  Nikhil Vanjani, Garrett Greiner, Sri Aravinda Krishnan Thyagarajan, Pratik Soni (2025). New Constructions of Functional Adaptor Signatures: Broader Functions and Improved Efficiency. **To Appear in IEEE S&P 2026**. 
 
 In more detail, 
 - [VGTS25] presents Homomorphic Encryption (HE)-based FAS. Three instantiations are presented:
