@@ -1,0 +1,5189 @@
+#![allow(unused_imports)]
+
+// use super::*;
+// use crate::core_crypto::commons::generators::DeterministicSeeder;
+// #[cfg(feature = "zk-pok")]
+// use crate::core_crypto::commons::math::random::RandomGenerator;
+// use crate::core_crypto::commons::test_tools;
+// #[cfg(feature = "zk-pok")]
+// use rand::Rng;
+
+extern crate tfhe;
+extern crate rayon;
+extern crate pulp;
+extern crate tfhe_fft;
+extern crate dyn_stack;
+extern crate clap;
+extern crate serde;
+extern crate bincode;
+extern crate csv;
+extern crate rand;
+
+use tfhe::Seed;
+use tfhe::shortint::MessageModulus;
+use tfhe::shortint::CarryModulus;
+use std::collections::HashMap;
+use std::time::Instant;
+use tfhe::shortint::ClassicPBSParameters;
+use tfhe::ConfigBuilder;
+use tfhe::{generate_keys, generate_keys_with_public_key_ret_noise, set_server_key, ClientKey, FheUint8, ServerKey, Tag};
+use tfhe::prelude::*;
+// use slice_algorithms::*;
+
+use tfhe::core_crypto::prelude::*;
+use rand::rngs::StdRng;
+use rand::{SeedableRng, RngCore};
+// use tfhe::core_crypto::commons::generators::DeterministicSeeder;
+#[cfg(feature = "zk-pok")]
+use tfhe::core_crypto::commons::math::random::RandomGenerator;
+#[cfg(test)]
+use tfhe::core_crypto::commons::test_tools;
+#[cfg(feature = "zk-pok")]
+use rand::Rng;
+use tfhe::safe_serialization::safe_serialize;
+use tfhe::core_crypto::prelude::slice_algorithms::*;
+
+use tfhe::core_crypto::algorithms::lwe_encryption::decrypt_lwe_ciphertext;
+// use crate::deterministic_encryption::*;
+// use crate::deterministic_lin_algebra::*;
+use rayon::prelude::*;
+use crate::utils::*;
+use tfhe::shortint::parameters::PARAM_MESSAGE_2_CARRY_3_KS_PBS_GAUSSIAN_2M64;
+use tfhe::integer::RadixCiphertext;
+use tfhe::integer::block_decomposition::{BlockRecomposer, RecomposableFrom};
+// use tfhe::integer::encryption::create_clear_radix_block_iterator;
+use std::convert::TryInto;
+use tfhe::integer::block_decomposition::BlockDecomposer;
+
+const NB_TESTS: usize = 1;
+const MSG_BITS: u32 = 4;
+// const ENCODING: u32 = u128::BITS - MSG_BITS;
+const ENCODING: u32 = u64::BITS - MSG_BITS;
+
+// const BLOCK_PARAMS: ClassicPBSParameters = tfhe::shortint::prelude::PARAM_MESSAGE_2_CARRY_3_KS_PBS;
+const BLOCK_PARAMS: ClassicPBSParameters = PARAM_MESSAGE_2_CARRY_3_KS_PBS_GAUSSIAN_2M64;
+// const BLOCK_PARAMS: ClassicPBSParameters = tfhe::shortint::prelude::PARAM_MESSAGE_2_CARRY_2_KS_PBS;
+
+// should be an even number based on the security level required.
+const CUT_N_CHOOSE_NIZK_REPS: u32 = 80;
+
+mod deterministic_encryption;
+mod deterministic_lin_algebra;
+mod utils;
+
+
+fn test_sk_lwe_enc() {
+	println!("Testing encrypt_lwe_ciphertext");
+    // DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+    // computations
+    // Define parameters for LweCiphertext creation
+    let lwe_dimension = LweDimension(742);
+    let lwe_noise_distribution =
+        DynamicDistribution::new_gaussian_from_std_dev(StandardDev(4.998_277_131_225_527e-11));
+
+    // Create the PRNG
+    let mut seeder = new_seeder();
+    let seeder = seeder.as_mut();
+    let mut encryption_generator =
+        EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+    let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+    for _ in 0..NB_TESTS {
+        for msg in 0..2u128.pow(MSG_BITS) {
+            // Create the LweSecretKey
+            let lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+                lwe_dimension,
+                &mut secret_generator,
+            );
+
+            // Create the plaintext
+            let plaintext = Plaintext(msg << ENCODING);
+
+            // Create a new LweCiphertext
+            let mut lwe = LweCiphertext::new(
+                0u128,
+                lwe_dimension.to_lwe_size(),
+                CiphertextModulus::new_native(),
+            );
+
+			let now = Instant::now();
+            encrypt_lwe_ciphertext(
+                &lwe_secret_key,
+                &mut lwe,
+                plaintext,
+                lwe_noise_distribution,
+                &mut encryption_generator,
+            );
+            let sk_en_time = now.elapsed();
+            println!("sk_enc_time: {:?}", sk_en_time);
+
+            let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &lwe);
+
+            // Round and remove encoding
+            // First create a decomposer working on the high 4 bits corresponding to our
+            // encoding.
+            let decomposer = SignedDecomposer::new(
+                DecompositionBaseLog(MSG_BITS as usize),
+                DecompositionLevelCount(1),
+            );
+
+            let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+            // Remove the encoding
+            let cleartext = rounded >> ENCODING;
+
+            // Check we recovered the original message
+            assert_eq!(cleartext, msg);
+        }
+    }
+
+}
+
+fn test_sk_lwe_enc_det() {
+	println!("Testing encrypt_lwe_ciphertext_ret_noise");
+    // DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+    // computations
+    // Define parameters for LweCiphertext creation
+    let lwe_dimension = LweDimension(742);
+    let lwe_noise_distribution =
+        DynamicDistribution::new_gaussian_from_std_dev(StandardDev(4.998_277_131_225_527e-11));
+
+    // Create the PRNG
+    let mut seeder = new_seeder();
+    let seeder = seeder.as_mut();
+    let mut encryption_generator =
+        EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+    let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+    for _ in 0..NB_TESTS {
+        for msg in 0..2u128.pow(MSG_BITS) {
+            // Create the LweSecretKey
+            let lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+                lwe_dimension,
+                &mut secret_generator,
+            );
+
+            // Create the plaintext
+            let plaintext = Plaintext(msg << ENCODING);
+
+            // Create a new LweCiphertext
+            let mut lwe = LweCiphertext::new(
+                0u128,
+                lwe_dimension.to_lwe_size(),
+                CiphertextModulus::new_native(),
+            );
+
+            // let SecretKeyRandomVectors {
+            // 	mask,
+            // 	noise
+            // } = encrypt_lwe_ciphertext_ret_noise(
+            let noise = encrypt_lwe_ciphertext_ret_noise(
+                &lwe_secret_key,
+                &mut lwe,
+                plaintext,
+                lwe_noise_distribution,
+                &mut encryption_generator,
+            );
+            let mut mask = LweMask::from_container(
+	            vec![
+	                0u128; 
+	                lwe.lwe_size().to_lwe_dimension().0
+	            ], 
+	            CiphertextModulus::new_native());
+	        mask.as_mut().copy_from_slice(lwe.get_mask().as_ref());
+            // let mask = lwe.get_mask();
+            // println!("Encryption mask: {mask:?}");
+            // println!("Encryption noise: {noise:?}");
+
+            let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &lwe);
+
+            // Round and remove encoding
+            // First create a decomposer working on the high 4 bits corresponding to our
+            // encoding.
+            let decomposer = SignedDecomposer::new(
+                DecompositionBaseLog(MSG_BITS as usize),
+                DecompositionLevelCount(1),
+            );
+
+            let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+            // Remove the encoding
+            let cleartext = rounded >> ENCODING;
+
+            // Check we recovered the original message
+            assert_eq!(cleartext, msg);
+
+			// deterministically encrypt using the mask in binary_random_vector
+            let mut lwe2 = LweCiphertext::new(
+                0u128,
+                lwe_dimension.to_lwe_size(),
+                CiphertextModulus::new_native(),
+            );
+            encrypt_lwe_ciphertext_deterministic(
+                &lwe_secret_key,
+                &mut lwe2,
+                plaintext,
+                lwe_noise_distribution,
+                &mut encryption_generator,
+                &mask,
+                &noise,
+            );
+
+			assert!(lwe == lwe2);
+			println!("Deterministic LWE encryption: correct");
+
+        }
+    }
+
+}
+
+fn test_sk_lwe_add() {
+    // DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+    // computations
+    // Define parameters for LweCiphertext creation
+    let lwe_dimension = LweDimension(742);
+    let lwe_noise_distribution =
+        DynamicDistribution::new_gaussian_from_std_dev(StandardDev(4.998_277_131_225_527e-11));
+
+    // Create the PRNG
+    let mut seeder = new_seeder();
+    let seeder = seeder.as_mut();
+    let mut encryption_generator =
+        EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+    let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+    for _ in 0..NB_TESTS {
+        for msg in 0..2u128.pow(MSG_BITS) {
+     	   for msg2 in 0..2u128.pow(MSG_BITS) {
+	            // Create the LweSecretKey
+	            let lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+	                lwe_dimension,
+	                &mut secret_generator,
+	            );
+
+	            // Create the plaintext
+	           	let clear_a : u128 = msg;
+	           	let clear_b : u128 = msg2;
+	           	// let clear_b : u128 = msg+1;
+	            let plaintext_a = Plaintext(clear_a << ENCODING);
+	            let plaintext_b = Plaintext(clear_b << ENCODING);
+
+	            // Create a new LweCiphertext
+	            let mut a = LweCiphertext::new(
+	                0u128,
+	                lwe_dimension.to_lwe_size(),
+	                CiphertextModulus::new_native(),
+	            );
+	            let mut b = LweCiphertext::new(
+	                0u128,
+	                lwe_dimension.to_lwe_size(),
+	                CiphertextModulus::new_native(),
+	            );
+
+	            let noise_a = encrypt_lwe_ciphertext_ret_noise(
+	                &lwe_secret_key,
+	                &mut a,
+	                plaintext_a,
+	                lwe_noise_distribution,
+	                &mut encryption_generator,
+	            );
+	            let mask_a = a.get_mask();
+
+	            let noise_b = encrypt_lwe_ciphertext_ret_noise(
+	                &lwe_secret_key,
+	                &mut b,
+	                plaintext_b,
+	                lwe_noise_distribution,
+	                &mut encryption_generator,
+	            );
+	            let mask_b = b.get_mask();
+
+				let mut h_c = a.clone();
+				lwe_ciphertext_add(&mut h_c, &a, &b);
+
+				// let clear_c = clear_a + clear_b;
+				let clear_c : u128 = (clear_a + clear_b) % 2u128.pow(MSG_BITS);
+				let plaintext_c = Plaintext(clear_c << ENCODING);
+				// deterministically encrypt using the mask in binary_random_vector
+	            let mut c = LweCiphertext::new(
+	                0u128,
+	                lwe_dimension.to_lwe_size(),
+	                CiphertextModulus::new_native(),
+	            );
+
+				let mut c_clone = c.clone();
+				let mut mask_c = c_clone.get_mut_mask();
+				lwe_ciphertext_add_mask(&mut mask_c, &mask_a, &mask_b);
+				let noise_c = lwe_ciphertext_add_noise(&noise_a, &noise_b);
+
+	            encrypt_lwe_ciphertext_deterministic(
+	                &lwe_secret_key,
+	                &mut c,
+	                plaintext_c,
+	                lwe_noise_distribution,
+	                &mut encryption_generator,
+	                &LweMask::from_container(mask_c.as_ref().to_vec(), mask_c.ciphertext_modulus()),
+	                &noise_c,
+	            );
+
+				assert!(c == h_c);
+				println!("Randomness in LWE homomorphic addition: correct");
+
+	            let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &h_c);
+
+	            // Round and remove encoding
+	            // First create a decomposer working on the high 4 bits corresponding to our
+	            // encoding.
+	            let decomposer = SignedDecomposer::new(
+	                DecompositionBaseLog(MSG_BITS as usize),
+	                DecompositionLevelCount(1),
+	            );
+
+	            let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	            // Remove the encoding
+	            let cleartext = rounded >> ENCODING;
+
+	            // Check we recovered the original message
+	            assert_eq!(cleartext, clear_c);
+				println!("Decryption of homomorphic addition: correct");
+
+        	}
+        }
+    }
+}
+
+fn test_sk_lwe_mult_const() {
+    // DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+    // computations
+    // Define parameters for LweCiphertext creation
+    let lwe_dimension = LweDimension(742);
+    let lwe_noise_distribution =
+        DynamicDistribution::new_gaussian_from_std_dev(StandardDev(4.998_277_131_225_527e-11));
+
+    // Create the PRNG
+    let mut seeder = new_seeder();
+    let seeder = seeder.as_mut();
+    let mut encryption_generator =
+        EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+    let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+    for _ in 0..NB_TESTS {
+        for msg in 0..2u128.pow(MSG_BITS) {
+     	   for msg2 in 0..2u128.pow(MSG_BITS) {
+	            // Create the LweSecretKey
+	            let lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+	                lwe_dimension,
+	                &mut secret_generator,
+	            );
+
+	            // Create the plaintext
+	           	let clear_a : u128 = msg;
+	           	let clear_b : u128 = msg2;
+	           	// let clear_b : u128 = msg+1;
+	            let plaintext_a = Plaintext(clear_a << ENCODING);
+
+	            // Create a new LweCiphertext
+	            let mut a = LweCiphertext::new(
+	                0u128,
+	                lwe_dimension.to_lwe_size(),
+	                CiphertextModulus::new_native(),
+	            );
+
+	            let noise_a = encrypt_lwe_ciphertext_ret_noise(
+	                &lwe_secret_key,
+	                &mut a,
+	                plaintext_a,
+	                lwe_noise_distribution,
+	                &mut encryption_generator,
+	            );
+	            let mask_a = a.get_mask();
+
+				let mut h_c = a.clone();
+				lwe_ciphertext_cleartext_mul(&mut h_c, &a, Cleartext(clear_b));
+
+				// let clear_c = clear_a + clear_b;
+				let clear_c : u128 = (clear_a * clear_b) % 2u128.pow(MSG_BITS);
+				let plaintext_c = Plaintext(clear_c << ENCODING);
+				// deterministically encrypt using the mask in binary_random_vector
+	            let mut c = LweCiphertext::new(
+	                0u128,
+	                lwe_dimension.to_lwe_size(),
+	                CiphertextModulus::new_native(),
+	            );
+
+				let mut c_clone = c.clone();
+				let mut mask_c = c_clone.get_mut_mask();
+				lwe_ciphertext_cleartext_mul_mask(&mut mask_c, &mask_a, &clear_b);
+				let noise_c = lwe_ciphertext_cleartext_mul_noise(&noise_a, &clear_b);
+
+	            encrypt_lwe_ciphertext_deterministic(
+	                &lwe_secret_key,
+	                &mut c,
+	                plaintext_c,
+	                lwe_noise_distribution,
+	                &mut encryption_generator,
+	                &LweMask::from_container(mask_c.as_ref().to_vec(), mask_c.ciphertext_modulus()),
+	                &noise_c,
+	            );
+
+				assert!(c == h_c);
+				println!("Randomness in homomorphic multiplication with constant: correct");
+
+	            let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &h_c);
+
+	            // Round and remove encoding
+	            // First create a decomposer working on the high 4 bits corresponding to our
+	            // encoding.
+	            let decomposer = SignedDecomposer::new(
+	                DecompositionBaseLog(MSG_BITS as usize),
+	                DecompositionLevelCount(1),
+	            );
+
+	            let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	            // Remove the encoding
+	            let cleartext = rounded >> ENCODING;
+
+	            // Check we recovered the original message
+	            assert_eq!(cleartext, clear_c);
+				println!("Decryption of homomorphic multiplication with constant: correct");
+
+        	}
+        }
+    }
+}
+
+fn test_pk_lwe_enc() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweCiphertext creation
+	let lwe_dimension = LweDimension(742);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(lwe_dimension, &mut secret_generator);
+
+	let lwe_public_key = allocate_and_generate_new_lwe_public_key(
+	    &lwe_secret_key,
+	    zero_encryption_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	// Create the plaintext
+	let msg = 3u64;
+	let plaintext = Plaintext(msg << 60);
+
+	// Create a new LweCiphertext
+	let mut lwe = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+
+	let now = Instant::now();
+	encrypt_lwe_ciphertext_with_public_key(
+	    &lwe_public_key,
+	    &mut lwe,
+	    plaintext,
+	    &mut secret_generator,
+	);
+    let pk_en_time = now.elapsed();
+    println!("pk_enc_time: {:?}", pk_en_time);
+
+	let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &lwe);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	// Remove the encoding
+	let cleartext = rounded >> 60;
+
+	// Check we recovered the original message
+	assert_eq!(cleartext, msg);
+
+}
+
+fn test_pk_lwe_enc_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweCiphertext creation
+	let lwe_dimension = LweDimension(742);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(lwe_dimension, &mut secret_generator);
+
+	let lwe_public_key = allocate_and_generate_new_lwe_public_key(
+	    &lwe_secret_key,
+	    zero_encryption_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	// Create the plaintext
+	let msg = 3u64;
+	let plaintext = Plaintext(msg << 60);
+
+	// Create a new LweCiphertext
+	let mut lwe = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+
+	let PublicKeyRandomVectors {binary_random_vector} = encrypt_lwe_ciphertext_with_public_key_ret_mask(
+	    &lwe_public_key,
+	    &mut lwe,
+	    plaintext,
+	    &mut secret_generator,
+	);
+	// println!("check");
+	println!("binary_random_vector length: {:?}", binary_random_vector.len());
+	// println!("binary_random_vector: {:?}", binary_random_vector);
+
+	let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &lwe);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	// Remove the encoding
+	let cleartext = rounded >> 60;
+
+	// Check we recovered the original message
+	assert_eq!(cleartext, msg);
+	println!("Decryption: correct");
+
+	// deterministically encrypt using the mask in binary_random_vector
+	let mut lwe2 = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+	encrypt_lwe_ciphertext_with_public_key_deterministic(
+	    &lwe_public_key,
+	    &mut lwe2,
+	    plaintext,
+	    &binary_random_vector,
+	    // binary_random_vector,
+	);
+
+	assert!(lwe == lwe2);
+	println!("Deterministic encryption: correct");
+
+	// println!("check");
+	// if lwe != lwe2 {
+	// 	println!("lwe != lwe2")
+	// }
+	// if lwe.clone().into_container() != lwe2.clone().into_container() {
+	// 	println!("lwe.into_container() != lwe2.into_container()")
+	// }
+	// if lwe.clone().ciphertext_modulus() != lwe2.clone().ciphertext_modulus() {
+	// 	println!("lwe.ciphertext_modulus() != lwe2.ciphertext_modulus()")
+	// }
+	// println!("check2");
+
+}
+
+fn test_pk_lwe_add() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweCiphertext creation
+	let lwe_dimension = LweDimension(742);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(lwe_dimension, &mut secret_generator);
+
+	// let now = Instant::now();
+	let lwe_public_key = allocate_and_generate_new_lwe_public_key(
+	    &lwe_secret_key,
+	    zero_encryption_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	// let pk_time = now.elapsed();
+	// println!("time to generate pk: {:.2?}", pk_time);
+
+	// Create the plaintexts
+	let clear_a = 3u64;
+	let plaintext_a = Plaintext(clear_a << 60);
+	let clear_b = 4u64;
+	let plaintext_b = Plaintext(clear_b << 60);
+
+	// Create a new LweCiphertext
+	let mut a = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+	let mut b = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+
+	let mask_a = encrypt_lwe_ciphertext_with_public_key_ret_mask(
+	    &lwe_public_key,
+	    &mut a,
+	    plaintext_a,
+	    &mut secret_generator,
+	);
+
+	let mask_b = encrypt_lwe_ciphertext_with_public_key_ret_mask(
+	    &lwe_public_key,
+	    &mut b,
+	    plaintext_b,
+	    &mut secret_generator,
+	);
+	// println!("check");
+	println!("mask_a.binary_random_vector length: {:?}", mask_a.binary_random_vector.len());
+	println!("mask_b.binary_random_vector length: {:?}", mask_b.binary_random_vector.len());
+	// println!("binary_random_vector: {:?}", binary_random_vector);
+
+	let mut h_c = a.clone();
+	lwe_ciphertext_add(&mut h_c, &a, &b);
+
+	let mut mask_c = mask_a.clone();
+	println!("mask_c.binary_random_vector length: {:?}", mask_c.binary_random_vector.len());
+	lwe_ciphertext_add_pk_random_vectors(&mut mask_c, &mask_a, &mask_b);
+
+	let clear_c = clear_a + clear_b;
+	let plaintext_c = Plaintext(clear_c << 60);
+	// deterministically encrypt using the mask in binary_random_vector
+	let mut c = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+	encrypt_lwe_ciphertext_with_public_key_deterministic(
+	    &lwe_public_key,
+	    &mut c,
+	    plaintext_c,
+	    // mask_c_vec,
+	    &mask_c.binary_random_vector,
+	    // mask_c.binary_random_vector,
+	);
+
+	assert!(c == h_c);
+	println!("Randomness in homomorphic addition: correct");
+
+	let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &h_c);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	// Remove the encoding
+	let cleartext = rounded >> 60;
+
+	// Check we recovered the original message
+	assert_eq!(cleartext, clear_c);
+	println!("Decryption of homomorphic addition: correct");
+
+}
+
+fn test_pk_lwe_mult_const() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweCiphertext creation
+	let lwe_dimension = LweDimension(742);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+	println!("ciphertext_modulus: {:?}", ciphertext_modulus);
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(lwe_dimension, &mut secret_generator);
+
+	let lwe_public_key = allocate_and_generate_new_lwe_public_key(
+	    &lwe_secret_key,
+	    zero_encryption_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	// Create the plaintexts
+	let clear_a = 3u64;
+	let plaintext_a = Plaintext(clear_a << 60);
+	let clear_b = 4u64;
+
+	// Create a new LweCiphertext
+	let mut a = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+
+	let mask_a = encrypt_lwe_ciphertext_with_public_key_ret_mask(
+	    &lwe_public_key,
+	    &mut a,
+	    plaintext_a,
+	    &mut secret_generator,
+	);
+
+	// println!("check");
+	println!("mask_a.binary_random_vector length: {:?}", mask_a.binary_random_vector.len());
+	// println!("binary_random_vector: {:?}", binary_random_vector);
+
+	let mut h_c = a.clone();
+	lwe_ciphertext_cleartext_mul(&mut h_c, &a, Cleartext(clear_b));
+
+	let mut mask_c = mask_a.clone();
+	println!("mask_c.binary_random_vector length: {:?}", mask_c.binary_random_vector.len());
+	lwe_ciphertext_cleartext_mul_pk_random_vectors(&mut mask_c, &mask_a, Cleartext(clear_b));
+
+	let clear_c = clear_a * clear_b;
+	let plaintext_c = Plaintext(clear_c << 60);
+	// deterministically encrypt using the mask in binary_random_vector
+	let mut c = LweCiphertext::new(0u64, lwe_dimension.to_lwe_size(), ciphertext_modulus);
+	encrypt_lwe_ciphertext_with_public_key_deterministic(
+	    &lwe_public_key,
+	    &mut c,
+	    plaintext_c,
+	    // mask_c_vec,
+	    &mask_c.binary_random_vector,
+	    // mask_c.binary_random_vector,
+	);
+
+	assert!(c == h_c);
+	println!("Randomness in homomorphic multiplication with constant: correct");
+
+	let decrypted_plaintext = decrypt_lwe_ciphertext(&lwe_secret_key, &h_c);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	// Remove the encoding
+	let cleartext = rounded >> 60;
+
+	// Check we recovered the original message
+	assert_eq!(cleartext, clear_c);
+	println!("Decryption of homomorphic multiplication with constant: correct");
+
+}
+
+
+fn test_sk_glwe_enc() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GlweCiphertext creation
+	let glwe_size = GlweSize(2);
+	let polynomial_size = PolynomialSize(1024);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_size.to_glwe_dimension(),
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+	// Create the plaintext
+	let msg = 3u64;
+	let encoded_msg = msg << 60;
+	let plaintext_list = PlaintextList::new(encoded_msg, PlaintextCount(polynomial_size.0));
+
+	// Create a new GlweCiphertext
+	let mut glwe = GlweCiphertext::new(0u64, glwe_size, polynomial_size, ciphertext_modulus);
+
+	encrypt_glwe_ciphertext(
+	    &glwe_secret_key,
+	    &mut glwe,
+	    &plaintext_list,
+	    glwe_noise_distribution,
+	    &mut encryption_generator,
+	);
+
+	let mut output_plaintext_list = PlaintextList::new(0u64, plaintext_list.plaintext_count());
+
+	decrypt_glwe_ciphertext(&glwe_secret_key, &glwe, &mut output_plaintext_list);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	output_plaintext_list
+	    .iter_mut()
+	    .for_each(|elt| *elt.0 = decomposer.closest_representable(*elt.0));
+
+	// Get the raw vector
+	let mut cleartext_list = output_plaintext_list.into_container();
+	// Remove the encoding
+	cleartext_list.iter_mut().for_each(|elt| *elt >>= 60);
+	// Get the list immutably
+	let cleartext_list = cleartext_list;
+
+	// Check we recovered the original message for each plaintext we encrypted
+	cleartext_list.iter().for_each(|&elt| assert_eq!(elt, msg));
+}
+
+fn test_sk_glwe_enc_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GlweCiphertext creation
+	let glwe_size = GlweSize(2);
+	let polynomial_size = PolynomialSize(1024);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_size.to_glwe_dimension(),
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+	// Create the plaintext
+	let msg = 3u64;
+	let encoded_msg = msg << 60;
+	let plaintext_list = PlaintextList::new(encoded_msg, PlaintextCount(polynomial_size.0));
+
+	// Create a new GlweCiphertext
+	let mut glwe = GlweCiphertext::new(0u64, glwe_size, polynomial_size, ciphertext_modulus);
+
+	let noise = encrypt_glwe_ciphertext_ret_noise(
+	    &glwe_secret_key,
+	    &mut glwe,
+	    &plaintext_list,
+	    glwe_noise_distribution,
+	    &mut encryption_generator,
+	);
+	let mask = glwe.get_mask();
+
+	let mut output_plaintext_list = PlaintextList::new(0u64, plaintext_list.plaintext_count());
+
+	decrypt_glwe_ciphertext(&glwe_secret_key, &glwe, &mut output_plaintext_list);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	output_plaintext_list
+	    .iter_mut()
+	    .for_each(|elt| *elt.0 = decomposer.closest_representable(*elt.0));
+
+	// Get the raw vector
+	let mut cleartext_list = output_plaintext_list.into_container();
+	// Remove the encoding
+	cleartext_list.iter_mut().for_each(|elt| *elt >>= 60);
+	// Get the list immutably
+	let cleartext_list = cleartext_list;
+
+	// Check we recovered the original message for each plaintext we encrypted
+	cleartext_list.iter().for_each(|&elt| assert_eq!(elt, msg));
+
+	let mut glwe2 = GlweCiphertext::new(0u64, glwe_size, polynomial_size, ciphertext_modulus);
+	encrypt_glwe_ciphertext_deterministic(
+	    &glwe_secret_key,
+	    &mut glwe2,
+	    &plaintext_list,
+	    glwe_noise_distribution,
+	    &mut encryption_generator,
+	    &mask,
+	    &noise,
+	);
+
+	assert!(glwe == glwe2);
+	println!("Deterministic GLWE encryption: correct");
+
+}
+
+fn test_sk_glwe_add() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GlweCiphertext creation
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_dimension,
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+    for _ in 0..NB_TESTS {
+        for msg in 0..2u128.pow(MSG_BITS) {
+     	   for msg2 in 0..2u128.pow(MSG_BITS) {
+				// Create the plaintext
+				let clear_a : u128 = msg;
+				let clear_b :u128 = msg2;
+				let encoded_clear_a = clear_a << ENCODING;
+				let encoded_clear_b = clear_b << ENCODING;
+				let plaintext_list_a = PlaintextList::new(encoded_clear_a, PlaintextCount(polynomial_size.0));
+				let plaintext_list_b = PlaintextList::new(encoded_clear_b, PlaintextCount(polynomial_size.0));
+
+				// Create a new GlweCiphertext
+				let mut a = GlweCiphertext::new(
+				    0u128,
+				    glwe_dimension.to_glwe_size(),
+				    polynomial_size,
+				    ciphertext_modulus,
+				);
+				let noise_a = encrypt_glwe_ciphertext_ret_noise(
+				    &glwe_secret_key,
+				    &mut a,
+				    &plaintext_list_a,
+				    glwe_noise_distribution,
+				    &mut encryption_generator,
+				);
+	            let mask_a = a.get_mask();
+
+				let mut b = GlweCiphertext::new(
+				    0u128,
+				    glwe_dimension.to_glwe_size(),
+				    polynomial_size,
+				    ciphertext_modulus,
+				);
+				let noise_b = encrypt_glwe_ciphertext_ret_noise(
+				    &glwe_secret_key,
+				    &mut b,
+				    &plaintext_list_b,
+				    glwe_noise_distribution,
+				    &mut encryption_generator,
+				);
+	            let mask_b = b.get_mask();
+
+				let mut h_c = a.clone();
+
+				glwe_ciphertext_add(&mut h_c, &a, &b);
+
+				// TESTING: deterministic homomorphic addition
+				let clear_c : u128 = (clear_a + clear_b) % 2u128.pow(MSG_BITS);
+				let encoded_clear_c = clear_c << ENCODING;
+				let plaintext_list_c = PlaintextList::new(encoded_clear_c, PlaintextCount(polynomial_size.0));
+				
+				let mut c = GlweCiphertext::new(
+				    0u128,
+				    glwe_dimension.to_glwe_size(),
+				    polynomial_size,
+				    ciphertext_modulus,
+				);
+
+				let mut c_clone = c.clone();
+				let mut mask_c = c_clone.get_mut_mask();
+				glwe_ciphertext_add_mask(&mut mask_c, &mask_a, &mask_b);
+				let noise_c = glwe_ciphertext_add_noise(&noise_a, &noise_b);
+
+				encrypt_glwe_ciphertext_deterministic(
+				    &glwe_secret_key,
+				    &mut c,
+				    &plaintext_list_c,
+				    glwe_noise_distribution,
+				    &mut encryption_generator,
+	                &GlweMask::from_container(mask_c.as_ref(), mask_c.polynomial_size(), mask_c.ciphertext_modulus()),
+				    // &mask,
+				    &noise_c,
+				);
+
+				assert!(c == h_c);
+				println!("Randomness in GLWE homomorphic addition: correct");
+
+				// TESTING: decryption
+				let mut plaintext_list_c =
+				    PlaintextList::new(0u128, PlaintextCount(h_c.polynomial_size().0));
+
+				decrypt_glwe_ciphertext(&glwe_secret_key, &h_c, &mut plaintext_list_c);
+
+				// Round and remove encoding
+				// First create a decomposer working on the high 4 bits corresponding to our encoding.
+				let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+				// Round and remove encoding in the output plaintext list
+				plaintext_list_c
+				    .iter_mut()
+				    .for_each(|x| *x.0 = decomposer.closest_representable(*x.0) >> ENCODING);
+
+				// Check we recovered the expected result
+				assert!(plaintext_list_c.iter().all(|x| *x.0 == clear_c));
+			}
+		}
+	}
+}
+
+fn test_sk_glwe_mult_const() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GlweCiphertext creation
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_dimension,
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+    for _ in 0..NB_TESTS {
+        for msg in 0..2u128.pow(MSG_BITS) {
+     	   for msg2 in 0..2u128.pow(MSG_BITS) {
+				// Create the plaintext
+				let clear_a : u128 = msg;
+				let clear_b :u128 = msg2;
+				let encoded_clear_a = clear_a << ENCODING;
+				let plaintext_list_a = PlaintextList::new(encoded_clear_a, PlaintextCount(polynomial_size.0));
+
+				// Create a new GlweCiphertext
+				let mut a = GlweCiphertext::new(
+				    0u128,
+				    glwe_dimension.to_glwe_size(),
+				    polynomial_size,
+				    ciphertext_modulus,
+				);
+				let noise_a = encrypt_glwe_ciphertext_ret_noise(
+				    &glwe_secret_key,
+				    &mut a,
+				    &plaintext_list_a,
+				    glwe_noise_distribution,
+				    &mut encryption_generator,
+				);
+	            let mask_a = a.get_mask();
+
+				let mut h_c = a.clone();
+				glwe_ciphertext_cleartext_mul(&mut h_c, &a, Cleartext(clear_b));
+
+				// TESTING: deterministic homomorphic multiplication with constant 
+				let clear_c : u128 = (clear_a * clear_b) % 2u128.pow(MSG_BITS);
+				let encoded_clear_c = clear_c << ENCODING;
+				let plaintext_list_c = PlaintextList::new(encoded_clear_c, PlaintextCount(polynomial_size.0));
+				
+				let mut c = GlweCiphertext::new(
+				    0u128,
+				    glwe_dimension.to_glwe_size(),
+				    polynomial_size,
+				    ciphertext_modulus,
+				);
+
+				let mut c_clone = c.clone();
+				let mut mask_c = c_clone.get_mut_mask();
+				glwe_ciphertext_cleartext_mul_mask(&mut mask_c, &mask_a, &clear_b);
+				let noise_c = glwe_ciphertext_cleartext_mul_noise(&noise_a, &clear_b);
+
+				encrypt_glwe_ciphertext_deterministic(
+				    &glwe_secret_key,
+				    &mut c,
+				    &plaintext_list_c,
+				    glwe_noise_distribution,
+				    &mut encryption_generator,
+	                &GlweMask::from_container(mask_c.as_ref(), mask_c.polynomial_size(), mask_c.ciphertext_modulus()),
+				    // &mask,
+				    &noise_c,
+				);
+
+				assert!(c == h_c);
+				println!("Randomness in GLWE homomorphic multiplication with constant: correct");
+
+				// TESTING: decryption
+				let mut plaintext_list_c =
+				    PlaintextList::new(0u128, PlaintextCount(h_c.polynomial_size().0));
+
+				decrypt_glwe_ciphertext(&glwe_secret_key, &h_c, &mut plaintext_list_c);
+
+				// Round and remove encoding
+				// First create a decomposer working on the high 4 bits corresponding to our encoding.
+				let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+				// Round and remove encoding in the output plaintext list
+				plaintext_list_c
+				    .iter_mut()
+				    .for_each(|x| *x.0 = decomposer.closest_representable(*x.0) >> ENCODING);
+
+				// Check we recovered the expected result
+				assert!(plaintext_list_c
+				    .iter()
+				    .all(|x| *x.0 == clear_c));
+			}
+		}
+	}
+}
+
+fn test_sk_ggsw_enc() {
+	println!("Testing encrypt_constant_seeded_ggsw_ciphertext");
+	use tfhe::core_crypto::prelude::*;
+
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GgswCiphertext creation
+	let glwe_size = GlweSize(2);
+	let polynomial_size = PolynomialSize(1024);
+	let decomp_base_log = DecompositionBaseLog(8);
+	let decomp_level_count = DecompositionLevelCount(3);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_size.to_glwe_dimension(),
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+	// Create the cleartext
+	let cleartext = Cleartext(3u64);
+
+	// Create a new GgswCiphertext
+	let mut ggsw = SeededGgswCiphertext::new(
+	    0u64,
+	    glwe_size,
+	    polynomial_size,
+	    decomp_base_log,
+	    decomp_level_count,
+	    seeder.seed().into(),
+	    ciphertext_modulus,
+	);
+
+	encrypt_constant_seeded_ggsw_ciphertext(
+	    &glwe_secret_key,
+	    &mut ggsw,
+	    cleartext,
+	    glwe_noise_distribution,
+	    seeder,
+	);
+
+	// println!("ggsw: {:?}", ggsw);
+	let ggsw = ggsw.decompress_into_ggsw_ciphertext();
+	// println!("ggsw: {:?}", ggsw);
+
+	let decrypted = decrypt_constant_ggsw_ciphertext(&glwe_secret_key, &ggsw);
+	assert_eq!(decrypted, cleartext);
+
+}
+
+fn test_sk_ggsw_enc_det() {
+	println!("Testing encrypt_constant_seeded_ggsw_ciphertext");
+	use tfhe::core_crypto::prelude::*;
+
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GgswCiphertext creation
+	let glwe_size = GlweSize(2);
+	let polynomial_size = PolynomialSize(1024);
+	let decomp_base_log = DecompositionBaseLog(8);
+	let decomp_level_count = DecompositionLevelCount(3);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_size.to_glwe_dimension(),
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+	// Create the cleartext
+	let cleartext = Cleartext(3u64);
+
+	// Create a new GgswCiphertext
+	let ggsw_seed = seeder.seed().into();
+	// println!("ggsw_seed: {:?}", ggsw_seed);
+	let mut ggsw = SeededGgswCiphertext::new(
+	    0u64,
+	    glwe_size,
+	    polynomial_size,
+	    decomp_base_log,
+	    decomp_level_count,
+	    ggsw_seed,
+	    ciphertext_modulus,
+	);
+
+	let (mask_vector, noise_vector) = encrypt_constant_seeded_ggsw_ciphertext_ret_mask_and_noise(
+	// encrypt_constant_seeded_ggsw_ciphertext_ret_mask_and_noise(
+	    &glwe_secret_key,
+	    &mut ggsw,
+	    cleartext,
+	    glwe_noise_distribution,
+	    seeder,
+	);
+
+	let ggsw = ggsw.decompress_into_ggsw_ciphertext();
+
+	let decrypted = decrypt_constant_ggsw_ciphertext(&glwe_secret_key, &ggsw);
+	assert_eq!(decrypted, cleartext);
+
+	// deterministically encrypt using the mask in binary_random_vector
+	// let ggsw2_seed = seeder.seed().into(); // this gives a new value, don't use
+	// println!("ggsw2_seed: {:?}", ggsw2_seed);
+	let mut ggsw2 = SeededGgswCiphertext::new(
+	    0u64,
+	    glwe_size,
+	    polynomial_size,
+	    decomp_base_log,
+	    decomp_level_count,
+	    ggsw_seed, // use the same seed as in ggsw
+	    // ggsw2_seed, // this gives a new value, don't use
+	    ciphertext_modulus,
+	);
+	
+    encrypt_constant_seeded_ggsw_ciphertext_deterministic(
+        &glwe_secret_key,
+	    &mut ggsw2,
+	    cleartext,
+	    glwe_noise_distribution,
+	    seeder,
+	    &mask_vector,
+	    &noise_vector,
+	);
+	// assert!(ggsw.ggsw_ciphertext_size() == ggsw2.ggsw_ciphertext_size());
+	// assert!(ggsw.ggsw_level_matrix_size() == ggsw2.ggsw_level_matrix_size());
+	// assert!(ggsw.ggsw_ciphertext_encryption_mask_sample_count() == ggsw2.ggsw_ciphertext_encryption_mask_sample_count());
+	// assert!(ggsw.ggsw_level_matrix_encryption_mask_sample_count() == ggsw2.ggsw_level_matrix_encryption_mask_sample_count());
+	// assert!(ggsw.ggsw_ciphertext_encryption_noise_sample_count() == ggsw2.ggsw_ciphertext_encryption_noise_sample_count());
+	// assert!(ggsw.ggsw_level_matrix_encryption_noise_sample_count() == ggsw2.ggsw_level_matrix_encryption_noise_sample_count());
+	
+	// assert!(ggsw.glwe_size() == ggsw2.glwe_size());
+	// assert!(ggsw.polynomial_size() == ggsw2.polynomial_size());
+	// assert!(ggsw.decomposition_base_log() == ggsw2.decomposition_base_log());
+	// assert!(ggsw.ciphertext_modulus() == ggsw2.ciphertext_modulus());
+	// if (ggsw.as_view() != ggsw2.as_view()) {
+	// 	println!("FAILED: as_view");
+	// 	println!("ggsw.as_view() : {:?}", ggsw.as_view());
+	// 	println!("ggsw2.as_view(): {:?}", ggsw2.as_view());
+
+	// }
+	// if (ggsw.as_ref() != ggsw2.as_ref()) {
+	// 	println!("FAILED: as_ref");
+	// }	
+	// if (ggsw.as_polynomial_list() != ggsw2.as_polynomial_list()) {
+	// 	println!("FAILED: as_polynomial_list");
+	// }	
+	// if (ggsw.as_glwe_list() != ggsw2.as_glwe_list()) {
+	// 	println!("FAILED: as_glwe_list");
+	// }
+
+	// println!("ggsw : {:?}", ggsw);
+	// println!("ggsw2: {:?}", ggsw2);
+	// assert!(ggsw == ggsw2);
+
+	let ggsw2 = ggsw2.decompress_into_ggsw_ciphertext();
+	assert!(ggsw == ggsw2);
+	println!("Deterministic GGSW encryption: correct");
+
+
+}
+
+fn test_sk_ggsw_par_enc() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GgswCiphertext creation
+	let glwe_size = GlweSize(2);
+	let polynomial_size = PolynomialSize(1024);
+	let decomp_base_log = DecompositionBaseLog(8);
+	let decomp_level_count = DecompositionLevelCount(3);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_size.to_glwe_dimension(),
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+	// Create the cleartext
+	let cleartext = Cleartext(3u64);
+
+	// Create a new GgswCiphertext
+	let mut ggsw = SeededGgswCiphertext::new(
+	    0u64,
+	    glwe_size,
+	    polynomial_size,
+	    decomp_base_log,
+	    decomp_level_count,
+	    seeder.seed().into(),
+	    ciphertext_modulus,
+	);
+
+	par_encrypt_constant_seeded_ggsw_ciphertext(
+	    &glwe_secret_key,
+	    &mut ggsw,
+	    cleartext,
+	    glwe_noise_distribution,
+	    seeder,
+	);
+
+	let ggsw = ggsw.decompress_into_ggsw_ciphertext();
+
+	let decrypted = decrypt_constant_ggsw_ciphertext(&glwe_secret_key, &ggsw);
+	assert_eq!(decrypted, cleartext);
+}
+
+fn test_sk_ggsw_par_enc_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for GgswCiphertext creation
+	let glwe_size = GlweSize(2);
+	let polynomial_size = PolynomialSize(1024);
+	let decomp_base_log = DecompositionBaseLog(8);
+	let decomp_level_count = DecompositionLevelCount(3);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the GlweSecretKey
+	let glwe_secret_key = allocate_and_generate_new_binary_glwe_secret_key(
+	    glwe_size.to_glwe_dimension(),
+	    polynomial_size,
+	    &mut secret_generator,
+	);
+
+	// Create the cleartext
+	let cleartext = Cleartext(3u64);
+
+	// Create a new GgswCiphertext
+	let ggsw_seed = seeder.seed().into();
+	let mut ggsw = SeededGgswCiphertext::new(
+	    0u64,
+	    glwe_size,
+	    polynomial_size,
+	    decomp_base_log,
+	    decomp_level_count,
+	    ggsw_seed,
+	    ciphertext_modulus,
+	);
+
+	let (mask_vector, noise_vector) = par_encrypt_constant_seeded_ggsw_ciphertext_ret_mask_and_noise(
+	// par_encrypt_constant_seeded_ggsw_ciphertext(
+	    &glwe_secret_key,
+	    &mut ggsw,
+	    cleartext,
+	    glwe_noise_distribution,
+	    seeder,
+	);
+
+	let ggsw = ggsw.decompress_into_ggsw_ciphertext();
+
+	let decrypted = decrypt_constant_ggsw_ciphertext(&glwe_secret_key, &ggsw);
+	assert_eq!(decrypted, cleartext);
+
+	// deterministically encrypt using the mask in binary_random_vector
+	// let ggsw2_seed = seeder.seed().into(); // this gives a new value, don't use
+	// println!("ggsw2_seed: {:?}", ggsw2_seed);
+	let mut ggsw2 = SeededGgswCiphertext::new(
+	    0u64,
+	    glwe_size,
+	    polynomial_size,
+	    decomp_base_log,
+	    decomp_level_count,
+	    ggsw_seed, // use the same seed as in ggsw
+	    // ggsw2_seed, // this gives a new value, don't use
+	    ciphertext_modulus,
+	);
+	
+    par_encrypt_constant_seeded_ggsw_ciphertext_deterministic(
+        &glwe_secret_key,
+	    &mut ggsw2,
+	    cleartext,
+	    glwe_noise_distribution,
+	    seeder,
+	    &mask_vector,
+	    &noise_vector,
+	);
+	// assert!(ggsw.ggsw_ciphertext_size() == ggsw2.ggsw_ciphertext_size());
+	// assert!(ggsw.ggsw_level_matrix_size() == ggsw2.ggsw_level_matrix_size());
+	// assert!(ggsw.ggsw_ciphertext_encryption_mask_sample_count() == ggsw2.ggsw_ciphertext_encryption_mask_sample_count());
+	// assert!(ggsw.ggsw_level_matrix_encryption_mask_sample_count() == ggsw2.ggsw_level_matrix_encryption_mask_sample_count());
+	// assert!(ggsw.ggsw_ciphertext_encryption_noise_sample_count() == ggsw2.ggsw_ciphertext_encryption_noise_sample_count());
+	// assert!(ggsw.ggsw_level_matrix_encryption_noise_sample_count() == ggsw2.ggsw_level_matrix_encryption_noise_sample_count());
+	
+	// assert!(ggsw.glwe_size() == ggsw2.glwe_size());
+	// assert!(ggsw.polynomial_size() == ggsw2.polynomial_size());
+	// assert!(ggsw.decomposition_base_log() == ggsw2.decomposition_base_log());
+	// assert!(ggsw.ciphertext_modulus() == ggsw2.ciphertext_modulus());
+	// if (ggsw.as_view() != ggsw2.as_view()) {
+	// 	println!("FAILED: as_view");
+	// 	println!("ggsw.as_view() : {:?}", ggsw.as_view());
+	// 	println!("ggsw2.as_view(): {:?}", ggsw2.as_view());
+
+	// }
+	// if (ggsw.as_ref() != ggsw2.as_ref()) {
+	// 	println!("FAILED: as_ref");
+	// }	
+	// if (ggsw.as_polynomial_list() != ggsw2.as_polynomial_list()) {
+	// 	println!("FAILED: as_polynomial_list");
+	// }	
+	// if (ggsw.as_glwe_list() != ggsw2.as_glwe_list()) {
+	// 	println!("FAILED: as_glwe_list");
+	// }
+
+	// println!("ggsw : {:?}", ggsw);
+	// println!("ggsw2: {:?}", ggsw2);
+	// assert!(ggsw == ggsw2);
+
+	let ggsw2 = ggsw2.decompress_into_ggsw_ciphertext();
+	assert!(ggsw == ggsw2);
+	println!("Deterministic GGSW parallel encryption: correct");
+
+}
+
+fn test_blind_rotate() {
+	// This example recreates a PBS by combining a blind rotate and a sample extract.
+
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	let small_lwe_dimension = LweDimension(742);
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let std_bootstrapping_key = par_allocate_and_generate_new_seeded_lwe_bootstrap_key(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	let message_modulus = 1u64 << 4;
+
+	// Our input message
+	let input_message = 3u64;
+
+	// Delta used to encode 4 bits of message + a bit of padding on u64
+	let delta = (1_u64 << 63) / message_modulus;
+
+	// Apply our encoding
+	let plaintext = Plaintext(input_message * delta);
+
+	// Allocate a new LweCiphertext and encrypt our plaintext
+	let lwe_ciphertext_in: LweCiphertextOwned<u64> = allocate_and_encrypt_new_lwe_ciphertext(
+	    &small_lwe_sk,
+	    plaintext,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+	// doing this operation in terms of performance as it's much more costly than a multiplication
+	// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+	// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+	// Generate the accumulator for our multiplication by 2 using a simple closure
+	let mut accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+	    polynomial_size,
+	    glwe_dimension.to_glwe_size(),
+	    message_modulus as usize,
+	    ciphertext_modulus,
+	    delta,
+	    |x: u64| 2 * x,
+	);
+
+	// Allocate the LweCiphertext to store the result of the PBS
+	let mut pbs_multiplication_ct = LweCiphertext::new(
+	    0u64,
+	    big_lwe_sk.lwe_dimension().to_lwe_size(),
+	    ciphertext_modulus,
+	);
+	println!("Performing blind rotation...");
+	blind_rotate_assign(&lwe_ciphertext_in, &mut accumulator, &fourier_bsk);
+	println!("Performing sample extraction...");
+	extract_lwe_sample_from_glwe_ciphertext(
+	    &accumulator,
+	    &mut pbs_multiplication_ct,
+	    MonomialDegree(0),
+	);
+
+	// Decrypt the PBS multiplication result
+	let pbs_multiplication_plaintext: Plaintext<u64> =
+	    decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+
+	// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+	// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+	// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+	let signed_decomposer =
+	    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+	// Round and remove our encoding
+	let pbs_multiplication_result: u64 =
+	    signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+
+	println!("Checking result...");
+	assert_eq!(6, pbs_multiplication_result);
+	println!(
+	    "Multiplication via PBS result is correct! Expected 6, got {pbs_multiplication_result}"
+	);
+}
+
+fn test_blind_rotate_det() {
+	// This example recreates a PBS by combining a blind rotate and a sample extract.
+
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	let small_lwe_dimension = LweDimension(742);
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let (std_bootstrapping_key, bsk_mask_vector, bsk_noise_vector) = par_allocate_and_generate_new_seeded_lwe_bootstrap_key_ret_mask_and_noise(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	// TODO: does this affect bsk_mask_vector and bsk_mask_error? Hopefully not.
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	let message_modulus = 1u64 << 4;
+
+	// Our input message
+	let input_message = 3u64;
+
+	// Delta used to encode 4 bits of message + a bit of padding on u64
+	let delta = (1_u64 << 63) / message_modulus;
+
+	// Apply our encoding
+	let plaintext = Plaintext(input_message * delta);
+
+	// Allocate a new LweCiphertext and encrypt our plaintext
+	let (lwe_ciphertext_in, lwe_ciphertext_in_noise) : (LweCiphertextOwned<u64>, LweBody<u64>) = allocate_and_encrypt_new_lwe_ciphertext_ret_noise(
+	    &small_lwe_sk,
+	    plaintext,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	let lwe_ciphertext_in_mask = lwe_ciphertext_in.get_mask();
+
+	// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+	// doing this operation in terms of performance as it's much more costly than a multiplication
+	// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+	// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+	// Generate the accumulator for our multiplication by 2 using a simple closure
+	let mut accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+	    polynomial_size,
+	    glwe_dimension.to_glwe_size(),
+	    message_modulus as usize,
+	    ciphertext_modulus,
+	    delta,
+	    |x: u64| 2 * x,
+	);
+	// accumulator_mask and accumulator_noise are zero.
+	let _accumulator_mask = accumulator.get_mask();
+	let _accumulator_noise = GlweBody::<Vec<u64>>::from_container(
+			vec![0u64; polynomial_size.0],
+			ciphertext_modulus
+		);
+
+	// Allocate the LweCiphertext to store the result of the PBS
+	let mut pbs_multiplication_ct = LweCiphertext::new(
+	    0u64,
+	    big_lwe_sk.lwe_dimension().to_lwe_size(),
+	    ciphertext_modulus,
+	);
+	println!("Performing blind rotation...");
+	// blind_rotate_assign(&lwe_ciphertext_in, &mut accumulator, &fourier_bsk);
+	let _new_accumulator_noise = blind_rotate_assign_ret_noise(
+									&lwe_ciphertext_in, 
+									&mut accumulator, 
+									&fourier_bsk,
+									&lwe_ciphertext_in_mask,
+									&lwe_ciphertext_in_noise,
+									// &accumulator_mask,
+									// &accumulator_noise,
+									bsk_mask_vector,
+									bsk_noise_vector,
+									);
+	// for the updated accumulator, the mask is same as it's mask.
+	let _new_accumulator_mask = accumulator.get_mask();
+	// for the updated accumulator, the noise is a little complex and computed next.
+	println!("Performing sample extraction...");
+	extract_lwe_sample_from_glwe_ciphertext(
+	    &accumulator,
+	    &mut pbs_multiplication_ct,
+	    MonomialDegree(0),
+	);
+
+	// Decrypt the PBS multiplication result
+	let pbs_multiplication_plaintext: Plaintext<u64> =
+	    decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+
+	// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+	// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+	// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+	let signed_decomposer =
+	    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+	// Round and remove our encoding
+	let pbs_multiplication_result: u64 =
+	    signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+
+	println!("Checking result...");
+	assert_eq!(6, pbs_multiplication_result);
+	println!(
+	    "Multiplication via PBS result is correct! Expected 6, got {pbs_multiplication_result}"
+	);
+}
+
+fn test_sk_key_switch() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweKeyswitchKey creation
+	let input_lwe_dimension = LweDimension(742);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let output_lwe_dimension = LweDimension(2048);
+	let decomp_base_log = DecompositionBaseLog(3);
+	let decomp_level_count = DecompositionLevelCount(5);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let input_lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(input_lwe_dimension, &mut secret_generator);
+	let output_lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+	    output_lwe_dimension,
+	    &mut secret_generator,
+	);
+
+	let ksk = allocate_and_generate_new_lwe_keyswitch_key(
+	    &input_lwe_secret_key,
+	    &output_lwe_secret_key,
+	    decomp_base_log,
+	    decomp_level_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	let num_bits = 6;
+    for val in 0..2u64.pow(num_bits) {
+		// Create the plaintext
+		let msg = val;
+		// let msg = 3u64;
+		let plaintext = Plaintext(msg << (64-num_bits));
+
+		// Create a new LweCiphertext
+		let input_lwe = allocate_and_encrypt_new_lwe_ciphertext(
+		    &input_lwe_secret_key,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		let mut output_lwe = LweCiphertext::new(
+		    0,
+		    output_lwe_secret_key.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+
+		keyswitch_lwe_ciphertext(&ksk, &input_lwe, &mut output_lwe);
+
+		let decrypted_plaintext = decrypt_lwe_ciphertext(&output_lwe_secret_key, &output_lwe);
+
+		// Round and remove encoding
+		// First create a decomposer working on the high 4 bits corresponding to our encoding.
+		let decomposer = SignedDecomposer::new(DecompositionBaseLog(num_bits.try_into().unwrap()), DecompositionLevelCount(1));
+
+		let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+		// Remove the encoding
+		let cleartext = rounded >> (64-num_bits);
+
+		// Check we recovered the original message
+		if cleartext != msg {
+			println!("FAILED: decrypted value ({:?}) v/s actual value ({:?})", cleartext, msg);
+		}	
+		// assert_eq!(cleartext, msg);	
+	}
+}
+
+fn test_sk_key_switch_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweKeyswitchKey creation
+	let input_lwe_dimension = LweDimension(742);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let output_lwe_dimension = LweDimension(2048);
+	let decomp_base_log = DecompositionBaseLog(3);
+	let decomp_level_count = DecompositionLevelCount(5);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let input_lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(input_lwe_dimension, &mut secret_generator);
+	let output_lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+	    output_lwe_dimension,
+	    &mut secret_generator,
+	);
+
+	let (ksk, ksk_mask_vector, ksk_noise_vector, _ksk_msg_vector) = allocate_and_generate_new_lwe_keyswitch_key_ret_mask_and_noise(
+	    &input_lwe_secret_key,
+	    &output_lwe_secret_key,
+	    decomp_base_log,
+	    decomp_level_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	let ksk2 = allocate_and_generate_new_lwe_keyswitch_key_deterministic(
+	    &input_lwe_secret_key,
+	    &output_lwe_secret_key,
+	    decomp_base_log,
+	    decomp_level_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	    &ksk_mask_vector,
+	    &ksk_noise_vector,
+	);
+
+	assert_eq!(ksk, ksk2);
+	println!("Deterministic ksk generation: correct");
+
+	// Create the plaintext
+	let msg = 3u64;
+	let plaintext = Plaintext(msg << 60);
+
+	// Create a new LweCiphertext
+	let input_lwe = allocate_and_encrypt_new_lwe_ciphertext(
+	    &input_lwe_secret_key,
+	    plaintext,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	let mut output_lwe = LweCiphertext::new(
+	    0,
+	    output_lwe_secret_key.lwe_dimension().to_lwe_size(),
+	    ciphertext_modulus,
+	);
+
+	keyswitch_lwe_ciphertext(&ksk, &input_lwe, &mut output_lwe);
+
+	let decrypted_plaintext = decrypt_lwe_ciphertext(&output_lwe_secret_key, &output_lwe);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	// Remove the encoding
+	let cleartext = rounded >> 60;
+
+	// Check we recovered the original message
+	assert_eq!(cleartext, msg);	
+}
+
+fn test_pk_key_switch(inp_lwe_dim : u64, out_lwe_dim : u64) {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweKeyswitchKey creation
+	// let input_lwe_dimension = LweDimension(4);
+	// let input_lwe_dimension = LweDimension(20);
+	// let input_lwe_dimension = LweDimension(100);
+	// let input_lwe_dimension = LweDimension(742);
+	// let input_lwe_dimension = LweDimension(2048);
+	let input_lwe_dimension = LweDimension(inp_lwe_dim.try_into().unwrap());
+	let lwe_noise_distribution =
+	    // Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	// let output_lwe_dimension = LweDimension(100);
+	// let output_lwe_dimension = LweDimension(742);
+	// let output_lwe_dimension = LweDimension(2048);
+	let output_lwe_dimension = LweDimension(out_lwe_dim.try_into().unwrap());
+	let decomp_base_log = DecompositionBaseLog(3);
+	let decomp_level_count = DecompositionLevelCount(5);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	println!("Creating PRNG...");
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+	let mut ksk_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey and LwePublicKey
+	println!("Creating LWESecretKey...");
+	let input_lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(input_lwe_dimension, &mut secret_generator);
+	let output_lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+	    output_lwe_dimension,
+	    &mut secret_generator,
+	);
+	println!("Creating LWEPublicKey...");
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(output_lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let mut now = Instant::now();
+	let output_lwe_public_key = allocate_and_generate_new_lwe_public_key(
+	    &output_lwe_secret_key,
+	    zero_encryption_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	let pk_gen_time = now.elapsed();
+	println!("Creating LWEPublicKey took {:?}", pk_gen_time);
+
+	now = Instant::now();
+	// let ksk = allocate_and_generate_new_lwe_keyswitch_key(
+	println!("Creating key switching key with public key...");
+
+	let ksk = allocate_and_generate_new_lwe_keyswitch_key_with_public_key(
+	    &input_lwe_secret_key,
+	    // &output_lwe_secret_key,
+	    &output_lwe_public_key,
+	    decomp_base_log,
+	    decomp_level_count,
+	    // lwe_noise_distribution,
+	    ciphertext_modulus,
+	    // &mut encryption_generator,
+	    // &mut secret_generato/r,
+	    &mut ksk_generator,
+	);
+	// println!("ksk: {:?}", ksk);
+	let ksk_gen_time = now.elapsed();
+	println!("Creating key switching key took {:?}", ksk_gen_time);
+
+
+	// let num_bits : usize = 4;
+	let num_bits = 8;
+    // for val in 3u64..4u64 {
+    for val in 0..2u64.pow(num_bits) {
+		// Create the plaintext
+		let msg = val;
+		// let msg = 3u64;
+		let plaintext = Plaintext(msg << (64-num_bits) );
+
+		// Create a new LweCiphertext
+		// println!("Encrypting...");
+		let input_lwe = allocate_and_encrypt_new_lwe_ciphertext(
+		    &input_lwe_secret_key,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		let mut output_lwe = LweCiphertext::new(
+		    0u64,
+		    output_lwe_secret_key.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+
+		// println!("Key switching...");
+		keyswitch_lwe_ciphertext(&ksk, &input_lwe, &mut output_lwe);
+
+		// println!("Decrypting...");
+		let decrypted_plaintext = decrypt_lwe_ciphertext(&output_lwe_secret_key, &output_lwe);
+
+		// Round and remove encoding
+		// First create a decomposer working on the high 4 bits corresponding to our encoding.
+		let decomposer = SignedDecomposer::new(DecompositionBaseLog(num_bits.try_into().unwrap()), DecompositionLevelCount(1));
+
+		let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+		// Remove the encoding
+		let cleartext = rounded >> (64-num_bits);
+
+		// Check we recovered the original message
+		if cleartext != msg {
+			println!("FAILED: decrypted value ({:?}) v/s actual value ({:?})", cleartext, msg);
+		}	
+		// assert_eq!(cleartext, msg);	
+	}
+}
+
+fn test_pk_key_switch_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define parameters for LweKeyswitchKey creation
+	// let input_lwe_dimension = LweDimension(742);
+	let input_lwe_dimension = LweDimension(100);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	// let output_lwe_dimension = LweDimension(2048);
+	let output_lwe_dimension = LweDimension(100);
+	let decomp_base_log = DecompositionBaseLog(3);
+	let decomp_level_count = DecompositionLevelCount(5);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+	let mut ksk_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create the LweSecretKey
+	let input_lwe_secret_key =
+	    allocate_and_generate_new_binary_lwe_secret_key(input_lwe_dimension, &mut secret_generator);
+	let output_lwe_secret_key = allocate_and_generate_new_binary_lwe_secret_key(
+	    output_lwe_dimension,
+	    &mut secret_generator,
+	);
+
+	println!("Creating LWEPublicKey...");
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(output_lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let mut now = Instant::now();
+	let output_lwe_public_key = allocate_and_generate_new_lwe_public_key(
+	    &output_lwe_secret_key,
+	    zero_encryption_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	let pk_gen_time = now.elapsed();
+	println!("Creating LWEPublicKey took {:?}", pk_gen_time);
+
+	now = Instant::now();
+	let (ksk, ksk_mask_vector, _ksk_msg_vector) = allocate_and_generate_new_lwe_keyswitch_key_with_public_key_ret_mask(
+	    &input_lwe_secret_key,
+	    &output_lwe_public_key,
+	    decomp_base_log,
+	    decomp_level_count,
+	    ciphertext_modulus,
+	    &mut ksk_generator,
+	);
+	let ksk_gen_time = now.elapsed();
+	println!("Creating key switching key took {:?}", ksk_gen_time);
+
+	let ksk2 = allocate_and_generate_new_lwe_keyswitch_key_with_public_key_deterministic(
+	    &input_lwe_secret_key,
+	    &output_lwe_public_key,
+	    decomp_base_log,
+	    decomp_level_count,
+	    ciphertext_modulus,
+	    // &mut ksk_generator,
+	    &ksk_mask_vector,
+	);
+
+	assert_eq!(ksk, ksk2);
+	println!("Deterministic public key ksk generation: correct");
+
+	// Create the plaintext
+	let msg = 3u64;
+	let plaintext = Plaintext(msg << 60);
+
+	// Create a new LweCiphertext
+	let input_lwe = allocate_and_encrypt_new_lwe_ciphertext(
+	    &input_lwe_secret_key,
+	    plaintext,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	let mut output_lwe = LweCiphertext::new(
+	    0,
+	    output_lwe_secret_key.lwe_dimension().to_lwe_size(),
+	    ciphertext_modulus,
+	);
+
+	keyswitch_lwe_ciphertext(&ksk, &input_lwe, &mut output_lwe);
+
+	let decrypted_plaintext = decrypt_lwe_ciphertext(&output_lwe_secret_key, &output_lwe);
+
+	// Round and remove encoding
+	// First create a decomposer working on the high 4 bits corresponding to our encoding.
+	let decomposer = SignedDecomposer::new(DecompositionBaseLog(4), DecompositionLevelCount(1));
+
+	let rounded = decomposer.closest_representable(decrypted_plaintext.0);
+
+	// Remove the encoding
+	let cleartext = rounded >> 60;
+
+	// Check we recovered the original message
+	assert_eq!(cleartext, msg);	
+}
+
+fn test_sk_pbs(multiplier_val: u64) {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	let small_lwe_dimension = LweDimension(742);
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let std_bootstrapping_key = par_allocate_and_generate_new_seeded_lwe_bootstrap_key(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	let message_modulus = 1u64 << 4;
+
+    for msg in 0..2u64.pow(MSG_BITS) {
+		// Our input message
+		// let input_message = 3u64;
+		let input_message = msg;
+
+		// Delta used to encode 4 bits of message + a bit of padding on u64
+		let delta = (1_u64 << 63) / message_modulus;
+		// let delta = (1_u64 << 62) / message_modulus;
+
+		// Apply our encoding
+		let plaintext = Plaintext(input_message * delta);
+
+		// Allocate a new LweCiphertext and encrypt our plaintext
+		let lwe_ciphertext_in: LweCiphertextOwned<u64> = allocate_and_encrypt_new_lwe_ciphertext(
+		    &small_lwe_sk,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+		// doing this operation in terms of performance as it's much more costly than a multiplication
+		// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+		// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+		// Generate the accumulator for our multiplication by 2 using a simple closure
+		// let multiplier = 2u64;
+		let multiplier = multiplier_val;
+		let accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+		    polynomial_size,
+		    glwe_dimension.to_glwe_size(),
+		    message_modulus as usize,
+		    ciphertext_modulus,
+		    delta,
+		    |x: u64| multiplier * x,
+		);
+		// let expected_output_message = (multiplier * input_message) % message_modulus;
+		let expected_output_message = multiplier * input_message;
+
+		// Allocate the LweCiphertext to store the result of the PBS
+		let mut pbs_multiplication_ct = LweCiphertext::new(
+		    0u64,
+		    big_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Computing PBS...");
+		programmable_bootstrap_lwe_ciphertext(
+		    &lwe_ciphertext_in,
+		    &mut pbs_multiplication_ct,
+		    &accumulator,
+		    &fourier_bsk,
+		);
+
+		// Decrypt the PBS multiplication result
+		let pbs_multiplication_plaintext: Plaintext<u64> =
+		    decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+		// println!("pbs_multiplication_plaintext: {:?}", pbs_multiplication_plaintext);
+
+		// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+		// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+		// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+		let signed_decomposer =
+		    // SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+		    SignedDecomposer::new(DecompositionBaseLog(6), DecompositionLevelCount(1));
+
+		// println!("pbs_multiplication_plaintext closest_representable: {:?}", signed_decomposer.closest_representable(pbs_multiplication_plaintext.0));
+		// Round and remove our encoding
+		let pbs_multiplication_result: u64 =
+		    signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+		// println!("pbs_multiplication_result: {:?}", pbs_multiplication_result);
+
+		println!("Checking result...");
+		assert_eq!(expected_output_message, pbs_multiplication_result);
+		println!(
+		    "Multiplication via PBS result is correct! Expected {expected_output_message}, got {pbs_multiplication_result}"
+		);
+	}
+}
+
+fn test_sk_pbs_full() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	let small_lwe_dimension = LweDimension(742);
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	let ksk_decomp_base_log = DecompositionBaseLog(3);
+	let ksk_decomp_level_count = DecompositionLevelCount(5);
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+
+	// Create keyswitch key to switch from big_lwe_sk to small_lwe_sk
+	let ksk = allocate_and_generate_new_lwe_keyswitch_key(
+	    &big_lwe_sk,
+	    &small_lwe_sk,
+	    ksk_decomp_base_log,
+	    ksk_decomp_level_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let std_bootstrapping_key = par_allocate_and_generate_new_seeded_lwe_bootstrap_key(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	// let message_modulus = 1u64 << 4;
+	let message_modulus = 1u64 << MSG_BITS;
+
+    for msg in 0..2u64.pow(MSG_BITS) {
+		// Our input message
+		let input_message = msg;
+		// let input_message = 3u64;
+
+		// Delta used to encode 4 bits of message + a bit of padding on u64
+		let delta = (1_u64 << 63) / message_modulus;
+		// let delta = (1_u64 << 62) / message_modulus;
+
+		// Apply our encoding
+		let plaintext = Plaintext(input_message * delta);
+
+		// Allocate a new LweCiphertext and encrypt our plaintext
+		let lwe_ciphertext_in: LweCiphertextOwned<u64> = allocate_and_encrypt_new_lwe_ciphertext(
+		    &small_lwe_sk,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+		// doing this operation in terms of performance as it's much more costly than a multiplication
+		// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+		// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+		// Generate the accumulator for our multiplication by 2 using a simple closure
+		let multiplier = 2u64;
+		let accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+		    polynomial_size,
+		    glwe_dimension.to_glwe_size(),
+		    message_modulus as usize,
+		    ciphertext_modulus,
+		    delta,
+		    |x: u64| multiplier * x,
+		);
+		// let expected_output_message = (multiplier * input_message) % message_modulus;
+		let expected_output_message = multiplier * input_message;
+
+		// Allocate the LweCiphertext to store the result of the PBS
+		let mut pbs_multiplication_ct = LweCiphertext::new(
+		    0u64,
+		    big_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Computing PBS...");
+		programmable_bootstrap_lwe_ciphertext(
+		    &lwe_ciphertext_in,
+		    &mut pbs_multiplication_ct,
+		    &accumulator,
+		    &fourier_bsk,
+		);
+
+		// Allocate the LWeCiphertext to store the result of the key switch
+		let mut key_switch_ct = LweCiphertext::new(
+		    0u64,
+		    small_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Key switching...");
+		keyswitch_lwe_ciphertext(&ksk, &pbs_multiplication_ct, &mut key_switch_ct);
+
+		// Decrypt the PBS multiplication result
+		// let pbs_multiplication_plaintext: Plaintext<u64> =
+		//     decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+		let key_switch_plaintext = decrypt_lwe_ciphertext(&small_lwe_sk, &key_switch_ct);
+
+		// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+		// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+		// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+		let signed_decomposer =
+		    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+		// Round and remove our encoding
+		let key_switch_result: u64 =
+		    signed_decomposer.closest_representable(key_switch_plaintext.0) / delta;
+		// let pbs_multiplication_result: u64 =
+		//     signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+
+		println!("Checking result...");
+		assert_eq!(expected_output_message, key_switch_result);
+		// assert_eq!(6, pbs_multiplication_result);
+		println!(
+		    "Multiplication via PBS, followed by key switch result is correct! Expected {expected_output_message}, got {key_switch_result}"
+		    // "Multiplication via PBS, followed by key switch result is correct! Expected 6, got {pbs_multiplication_result}"
+		);
+	}
+}
+
+fn test_sk_pbs_full_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	let small_lwe_dimension = LweDimension(742);
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	let ksk_decomp_base_log = DecompositionBaseLog(3);
+	let ksk_decomp_level_count = DecompositionLevelCount(5);
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+
+	// Create keyswitch key to switch from big_lwe_sk to small_lwe_sk
+	// TODO: build up towards allocate_and_generate_new_lwe_keyswitch_key_ret_mask_and_noise
+	let (ksk, _ksk_mask_vector, ksk_noise_vector, ksk_msg_vector) = allocate_and_generate_new_lwe_keyswitch_key_ret_mask_and_noise(
+	// let ksk = allocate_and_generate_new_lwe_keyswitch_key(
+	    &big_lwe_sk,
+	    &small_lwe_sk,
+	    ksk_decomp_base_log,
+	    ksk_decomp_level_count,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let std_bootstrapping_key = par_allocate_and_generate_new_seeded_lwe_bootstrap_key(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	// let message_modulus = 1u64 << 4;
+	let message_modulus = 1u64 << MSG_BITS;
+
+    for msg in 0..2u64.pow(MSG_BITS) {
+		// Our input message
+		let input_message = msg;
+		// let input_message = 3u64;
+
+		// Delta used to encode 4 bits of message + a bit of padding on u64
+		let delta = (1_u64 << 63) / message_modulus;
+		// let delta = (1_u64 << 62) / message_modulus;
+
+		// Apply our encoding
+		let plaintext = Plaintext(input_message * delta);
+
+		// Allocate a new LweCiphertext and encrypt our plaintext
+		let lwe_ciphertext_in: LweCiphertextOwned<u64> = allocate_and_encrypt_new_lwe_ciphertext(
+		    &small_lwe_sk,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+		// doing this operation in terms of performance as it's much more costly than a multiplication
+		// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+		// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+		// Generate the accumulator for our multiplication by 2 using a simple closure
+		let multiplier = 2u64;
+		let accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+		    polynomial_size,
+		    glwe_dimension.to_glwe_size(),
+		    message_modulus as usize,
+		    ciphertext_modulus,
+		    delta,
+		    |x: u64| multiplier * x,
+		);
+		// let expected_output_message = (multiplier * input_message) % message_modulus;
+		let expected_output_message = multiplier * input_message;
+		let expected_plaintext = Plaintext(expected_output_message * delta);
+
+		// Allocate the LweCiphertext to store the result of the PBS
+		let mut pbs_multiplication_ct = LweCiphertext::new(
+		    0u64,
+		    big_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Computing PBS...");
+		programmable_bootstrap_lwe_ciphertext(
+		    &lwe_ciphertext_in,
+		    &mut pbs_multiplication_ct,
+		    &accumulator,
+		    &fourier_bsk,
+		);
+
+		// Allocate the LWeCiphertext to store the result of the key switch
+		let mut key_switch_ct = LweCiphertext::new(
+		    0u64,
+		    small_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+
+		println!("Key switching...");
+		// keyswitch_lwe_ciphertext(&ksk, &pbs_multiplication_ct, &mut key_switch_ct);
+		let (key_switch_noise, noisy_message) = keyswitch_lwe_ciphertext_ret_noise(&ksk, &pbs_multiplication_ct, &mut key_switch_ct, &ksk_noise_vector, &ksk_msg_vector);
+    	let mut key_switch_mask = LweMask::from_container(
+            vec![
+                0u64; 
+                small_lwe_sk.lwe_dimension().0
+            ], 
+            ciphertext_modulus);
+        key_switch_mask.as_mut().copy_from_slice(key_switch_ct.get_mask().as_ref());
+		// let key_switch_mask = key_switch_ct.get_mask();
+
+		// Test if deterministic encryption matches for key_switch_ct
+		let mut key_switch_ct_deterministic = LweCiphertext::new(
+		    0u64,
+		    small_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+        encrypt_lwe_ciphertext_deterministic(
+            &small_lwe_sk,
+            &mut key_switch_ct_deterministic,
+            noisy_message,
+            // expected_plaintext,
+            lwe_noise_distribution,
+            &mut encryption_generator,
+            &key_switch_mask,
+            &key_switch_noise,
+        );
+        let mut diff_plaintext = expected_plaintext.0;
+        diff_plaintext = diff_plaintext.wrapping_sub(noisy_message.0);
+        println!("1: expected_plaintext: {:?}, noisy_message: {:?}, diff: {:?}", expected_plaintext, noisy_message, diff_plaintext);
+        println!("2: expected_plaintext: {:?}, noisy_message: {:?}, diff: {:?}", expected_plaintext.0 / delta, noisy_message.0 / delta, diff_plaintext / delta);
+        assert_eq!(key_switch_ct, key_switch_ct_deterministic);
+		println!("Deterministic programmable bootstrapping: correct");
+        
+		// Decrypt the PBS multiplication result
+		// let pbs_multiplication_plaintext: Plaintext<u64> =
+		//     decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+		let key_switch_plaintext = decrypt_lwe_ciphertext(&small_lwe_sk, &key_switch_ct);
+
+		// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+		// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+		// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+		let signed_decomposer =
+		    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+		// Round and remove our encoding
+		let key_switch_result: u64 =
+		    signed_decomposer.closest_representable(key_switch_plaintext.0) / delta;
+		// let pbs_multiplication_result: u64 =
+		//     signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+		let expected_plaintext_rounded: u64 =
+		    signed_decomposer.closest_representable(expected_plaintext.0);
+		let expected_plaintext_rounded_decoded = expected_plaintext_rounded / delta;
+		let noisy_message_rounded: u64 =
+		    signed_decomposer.closest_representable(noisy_message.0);
+		let noisy_message_rounded_decoded = noisy_message_rounded / delta;
+        println!("3: expected_plaintext: {:?}, noisy_message: {:?}", expected_plaintext_rounded, noisy_message_rounded);
+        println!("4: expected_plaintext: {:?}, noisy_message: {:?}", expected_plaintext_rounded_decoded, noisy_message_rounded_decoded);
+
+
+		println!("Checking result...");
+		assert_eq!(expected_output_message, key_switch_result);
+		// assert_eq!(6, pbs_multiplication_result);
+		println!(
+		    "Multiplication via PBS, followed by key switch result is correct! Expected {expected_output_message}, got {key_switch_result}"
+		    // "Multiplication via PBS, followed by key switch result is correct! Expected 6, got {pbs_multiplication_result}"
+		);
+	}
+}
+
+fn test_sk_pbs_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	let small_lwe_dimension = LweDimension(742);
+	let glwe_dimension = GlweDimension(1);
+	let polynomial_size = PolynomialSize(2048);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let (std_bootstrapping_key, _bsk_mask_vector, _bsk_noise_vector) = par_allocate_and_generate_new_seeded_lwe_bootstrap_key_ret_mask_and_noise(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	let message_modulus = 1u64 << 4;
+
+	// Our input message
+	let input_message = 3u64;
+
+	// Delta used to encode 4 bits of message + a bit of padding on u64
+	let delta = (1_u64 << 63) / message_modulus;
+
+	// Apply our encoding
+	let plaintext = Plaintext(input_message * delta);
+
+	// Allocate a new LweCiphertext and encrypt our plaintext
+	let (lwe_ciphertext_in, _lwe_ciphertext_in_noise) : (LweCiphertextOwned<u64>, LweBody<u64>) = allocate_and_encrypt_new_lwe_ciphertext_ret_noise(
+	    &small_lwe_sk,
+	    plaintext,
+	    lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	let _lwe_ciphertext_in_mask = lwe_ciphertext_in.get_mask();
+
+	// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+	// doing this operation in terms of performance as it's much more costly than a multiplication
+	// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+	// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+	// Generate the accumulator for our multiplication by 2 using a simple closure
+	let accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+	    polynomial_size,
+	    glwe_dimension.to_glwe_size(),
+	    message_modulus as usize,
+	    ciphertext_modulus,
+	    delta,
+	    |x: u64| 2 * x,
+	);
+	let _accumulator_mask = accumulator.get_mask();
+	let _accumulator_noise = GlweBody::<Vec<u64>>::from_container(
+			vec![0u64; polynomial_size.0],
+			ciphertext_modulus
+		);
+
+	// Allocate the LweCiphertext to store the result of the PBS
+	let mut pbs_multiplication_ct = LweCiphertext::new(
+	    0u64,
+	    big_lwe_sk.lwe_dimension().to_lwe_size(),
+	    ciphertext_modulus,
+	);
+	println!("Computing PBS...");
+	programmable_bootstrap_lwe_ciphertext(
+	    &lwe_ciphertext_in,
+	    &mut pbs_multiplication_ct,
+	    &accumulator,
+	    &fourier_bsk,
+	);
+
+	// Decrypt the PBS multiplication result
+	let pbs_multiplication_plaintext: Plaintext<u64> =
+	    decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+
+	// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+	// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+	// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+	let signed_decomposer =
+	    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+	// Round and remove our encoding
+	let pbs_multiplication_result: u64 =
+	    signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+
+	println!("Checking result...");
+	assert_eq!(6, pbs_multiplication_result);
+	println!(
+	    "Multiplication via PBS result is correct! Expected 6, got {pbs_multiplication_result}"
+	);
+}
+
+fn test_pk_pbs_full() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	// let small_lwe_dimension = LweDimension(742);
+	let small_lwe_dimension = LweDimension(128);
+	let glwe_dimension = GlweDimension(1);
+	// let polynomial_size = PolynomialSize(2048);
+	let polynomial_size = PolynomialSize(256);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let ksk_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	let ksk_decomp_base_log = DecompositionBaseLog(3);
+	let ksk_decomp_level_count = DecompositionLevelCount(5);
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+	let mut ksk_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+	println!("Creating LWEPublicKey...");
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(small_lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let mut now = Instant::now();
+	let small_lwe_pk = allocate_and_generate_new_lwe_public_key(
+	    &small_lwe_sk,
+	    zero_encryption_count,
+	    ksk_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	let pk_gen_time = now.elapsed();
+	println!("Creating LWEPublicKey took {:?}", pk_gen_time);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+	println!("big_lwe_sk dimension: {:?}", big_lwe_sk.lwe_dimension());
+
+	now = Instant::now();
+	println!("Creating key switching key with public key...");
+	// Create keyswitch key to switch from big_lwe_sk to small_lwe_sk
+	// let ksk = allocate_and_generate_new_lwe_keyswitch_key(
+	let ksk = allocate_and_generate_new_lwe_keyswitch_key_with_public_key(
+	    &big_lwe_sk,
+	    // &small_lwe_sk,
+	    &small_lwe_pk,
+	    ksk_decomp_base_log,
+	    ksk_decomp_level_count,
+	    // lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut ksk_generator,
+	);
+	let ksk_gen_time = now.elapsed();
+	println!("Creating key switching key took {:?}", ksk_gen_time);
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let std_bootstrapping_key = par_allocate_and_generate_new_seeded_lwe_bootstrap_key(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	// let message_modulus = 1u64 << 4;
+	let message_modulus = 1u64 << MSG_BITS;
+
+    for msg in 0..2u64.pow(MSG_BITS) {
+		// Our input message
+		let input_message = msg;
+		// let input_message = 3u64;
+
+		// Delta used to encode 4 bits of message + a bit of padding on u64
+		let delta = (1_u64 << 63) / message_modulus;
+		// let delta = (1_u64 << 62) / message_modulus;
+
+		// Apply our encoding
+		let plaintext = Plaintext(input_message * delta);
+
+		// Allocate a new LweCiphertext and encrypt our plaintext
+		let lwe_ciphertext_in: LweCiphertextOwned<u64> = allocate_and_encrypt_new_lwe_ciphertext(
+		    &small_lwe_sk,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+		// doing this operation in terms of performance as it's much more costly than a multiplication
+		// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+		// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+		// Generate the accumulator for our multiplication by 2 using a simple closure
+		let multiplier = 2u64;
+		let accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+		    polynomial_size,
+		    glwe_dimension.to_glwe_size(),
+		    message_modulus as usize,
+		    ciphertext_modulus,
+		    delta,
+		    |x: u64| multiplier * x,
+		);
+		// let expected_output_message = (multiplier * input_message) % message_modulus;
+		let expected_output_message = multiplier * input_message;
+
+		// Allocate the LweCiphertext to store the result of the PBS
+		let mut pbs_multiplication_ct = LweCiphertext::new(
+		    0u64,
+		    big_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Computing PBS...");
+		programmable_bootstrap_lwe_ciphertext(
+		    &lwe_ciphertext_in,
+		    &mut pbs_multiplication_ct,
+		    &accumulator,
+		    &fourier_bsk,
+		);
+
+		// Allocate the LWeCiphertext to store the result of the key switch
+		let mut key_switch_ct = LweCiphertext::new(
+		    0u64,
+		    small_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Key switching...");
+		keyswitch_lwe_ciphertext(&ksk, &pbs_multiplication_ct, &mut key_switch_ct);
+
+		// Decrypt the PBS multiplication result
+		// let pbs_multiplication_plaintext: Plaintext<u64> =
+		//     decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+		let key_switch_plaintext = decrypt_lwe_ciphertext(&small_lwe_sk, &key_switch_ct);
+
+		// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+		// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+		// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+		let signed_decomposer =
+		    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+		// Round and remove our encoding
+		let key_switch_result: u64 =
+		    signed_decomposer.closest_representable(key_switch_plaintext.0) / delta;
+		// let pbs_multiplication_result: u64 =
+		//     signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+
+		println!("Checking result...");
+		assert_eq!(expected_output_message, key_switch_result);
+		// assert_eq!(6, pbs_multiplication_result);
+		println!(
+		    "Multiplication via PBS, followed by key switch result is correct! Expected {expected_output_message}, got {key_switch_result}"
+		    // "Multiplication via PBS, followed by key switch result is correct! Expected 6, got {pbs_multiplication_result}"
+		);
+	}
+}
+
+fn test_pk_pbs_full_det() {
+	// DISCLAIMER: these toy example parameters are not guaranteed to be secure or yield correct
+	// computations
+	// Define the parameters for a 4 bits message able to hold the doubled 2 bits message
+	// let small_lwe_dimension = LweDimension(742);
+	let small_lwe_dimension = LweDimension(128);
+	let glwe_dimension = GlweDimension(1);
+	// let polynomial_size = PolynomialSize(2048);
+	let polynomial_size = PolynomialSize(256);
+	let lwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.000007069849454709433), 0.0);
+	let ksk_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let glwe_noise_distribution =
+	    Gaussian::from_dispersion_parameter(StandardDev(0.00000000000000029403601535432533), 0.0);
+	let pbs_base_log = DecompositionBaseLog(23);
+	let pbs_level = DecompositionLevelCount(1);
+	let ciphertext_modulus = CiphertextModulus::new_native();
+
+	let ksk_decomp_base_log = DecompositionBaseLog(3);
+	let ksk_decomp_level_count = DecompositionLevelCount(5);
+
+	// Request the best seeder possible, starting with hardware entropy sources and falling back to
+	// /dev/random on Unix systems if enabled via cargo features
+	let mut boxed_seeder = new_seeder();
+	// Get a mutable reference to the seeder as a trait object from the Box returned by new_seeder
+	let seeder = boxed_seeder.as_mut();
+
+	// Create a generator which uses a CSPRNG to generate secret keys
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+	let mut ksk_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+
+	// Create a generator which uses two CSPRNGs to generate public masks and secret encryption
+	// noise
+	let mut encryption_generator =
+	    EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+	println!("Generating keys...");
+
+	// Generate an LweSecretKey with binary coefficients
+	let small_lwe_sk =
+	    LweSecretKey::generate_new_binary(small_lwe_dimension, &mut secret_generator);
+	println!("Creating LWEPublicKey...");
+	let zero_encryption_count =
+	    LwePublicKeyZeroEncryptionCount(small_lwe_dimension.to_lwe_size().0 * 64 + 128);
+	let mut now = Instant::now();
+	let small_lwe_pk = allocate_and_generate_new_lwe_public_key(
+	    &small_lwe_sk,
+	    zero_encryption_count,
+	    ksk_noise_distribution,
+	    ciphertext_modulus,
+	    &mut encryption_generator,
+	);
+	let pk_gen_time = now.elapsed();
+	println!("Creating LWEPublicKey took {:?}", pk_gen_time);
+
+	// Generate a GlweSecretKey with binary coefficients
+	let glwe_sk =
+	    GlweSecretKey::generate_new_binary(glwe_dimension, polynomial_size, &mut secret_generator);
+
+	// Create a copy of the GlweSecretKey re-interpreted as an LweSecretKey
+	let big_lwe_sk = glwe_sk.clone().into_lwe_secret_key();
+	println!("big_lwe_sk dimension: {:?}", big_lwe_sk.lwe_dimension());
+
+	now = Instant::now();
+	println!("Creating key switching key with public key...");
+	// Create keyswitch key to switch from big_lwe_sk to small_lwe_sk
+	// let ksk = allocate_and_generate_new_lwe_keyswitch_key(
+	// let ksk = allocate_and_generate_new_lwe_keyswitch_key_with_public_key(
+	let (ksk, ksk_mask_vector, ksk_msg_vector) = allocate_and_generate_new_lwe_keyswitch_key_with_public_key_ret_mask(
+	    &big_lwe_sk,
+	    // &small_lwe_sk,
+	    &small_lwe_pk,
+	    ksk_decomp_base_log,
+	    ksk_decomp_level_count,
+	    // lwe_noise_distribution,
+	    ciphertext_modulus,
+	    &mut ksk_generator,
+	);
+	let ksk_gen_time = now.elapsed();
+	println!("Creating key switching key took {:?}", ksk_gen_time);
+
+	// Generate the seeded bootstrapping key to show how to handle entity decompression,
+	// we use the parallel variant for performance reason
+	let std_bootstrapping_key = par_allocate_and_generate_new_seeded_lwe_bootstrap_key(
+	    &small_lwe_sk,
+	    &glwe_sk,
+	    pbs_base_log,
+	    pbs_level,
+	    glwe_noise_distribution,
+	    ciphertext_modulus,
+	    seeder,
+	);
+
+	// We decompress the bootstrapping key
+	let std_bootstrapping_key: LweBootstrapKeyOwned<u64> =
+	    std_bootstrapping_key.decompress_into_lwe_bootstrap_key();
+
+	// Create the empty bootstrapping key in the Fourier domain
+	let mut fourier_bsk = FourierLweBootstrapKey::new(
+	    std_bootstrapping_key.input_lwe_dimension(),
+	    std_bootstrapping_key.glwe_size(),
+	    std_bootstrapping_key.polynomial_size(),
+	    std_bootstrapping_key.decomposition_base_log(),
+	    std_bootstrapping_key.decomposition_level_count(),
+	);
+
+	// Use the conversion function (a memory optimized version also exists but is more complicated
+	// to use) to convert the standard bootstrapping key to the Fourier domain
+	convert_standard_lwe_bootstrap_key_to_fourier(&std_bootstrapping_key, &mut fourier_bsk);
+	// We don't need the standard bootstrapping key anymore
+	drop(std_bootstrapping_key);
+
+	// Our 4 bits message space
+	// let message_modulus = 1u64 << 4;
+	let message_modulus = 1u64 << MSG_BITS;
+
+    for msg in 0..2u64.pow(MSG_BITS) {
+		// Our input message
+		let input_message = msg;
+		// let input_message = 3u64;
+
+		// Delta used to encode 4 bits of message + a bit of padding on u64
+		let delta = (1_u64 << 63) / message_modulus;
+		// let delta = (1_u64 << 62) / message_modulus;
+
+		// Apply our encoding
+		let plaintext = Plaintext(input_message * delta);
+
+		// Allocate a new LweCiphertext and encrypt our plaintext
+		let lwe_ciphertext_in: LweCiphertextOwned<u64> = allocate_and_encrypt_new_lwe_ciphertext(
+		    &small_lwe_sk,
+		    plaintext,
+		    lwe_noise_distribution,
+		    ciphertext_modulus,
+		    &mut encryption_generator,
+		);
+
+		// Now we will use a PBS to compute a multiplication by 2, it is NOT the recommended way of
+		// doing this operation in terms of performance as it's much more costly than a multiplication
+		// with a cleartext, however it resets the noise in a ciphertext to a nominal level and allows
+		// to evaluate arbitrary functions so depending on your use case it can be a better fit.
+
+		// Generate the accumulator for our multiplication by 2 using a simple closure
+		let multiplier = 2u64;
+		let accumulator: GlweCiphertextOwned<u64> = generate_programmable_bootstrap_glwe_lut(
+		    polynomial_size,
+		    glwe_dimension.to_glwe_size(),
+		    message_modulus as usize,
+		    ciphertext_modulus,
+		    delta,
+		    |x: u64| multiplier * x,
+		);
+		// let expected_output_message = (multiplier * input_message) % message_modulus;
+		let expected_output_message = multiplier * input_message;
+		let expected_plaintext = Plaintext(expected_output_message * delta);
+
+		// Allocate the LweCiphertext to store the result of the PBS
+		let mut pbs_multiplication_ct = LweCiphertext::new(
+		    0u64,
+		    big_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Computing PBS...");
+		programmable_bootstrap_lwe_ciphertext(
+		    &lwe_ciphertext_in,
+		    &mut pbs_multiplication_ct,
+		    &accumulator,
+		    &fourier_bsk,
+		);
+
+		// Allocate the LWeCiphertext to store the result of the key switch
+		let mut key_switch_ct = LweCiphertext::new(
+		    0u64,
+		    small_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		println!("Key switching...");
+		keyswitch_lwe_ciphertext(&ksk, &pbs_multiplication_ct, &mut key_switch_ct);
+		let (key_switch_mask, noisy_message) = keyswitch_lwe_ciphertext_ret_mask(&ksk, &pbs_multiplication_ct, &mut key_switch_ct, &ksk_mask_vector, &ksk_msg_vector);
+
+		// Test if deterministic encryption matches for key_switch_ct
+		let mut key_switch_ct_deterministic = LweCiphertext::new(
+		    0u64,
+		    small_lwe_sk.lwe_dimension().to_lwe_size(),
+		    ciphertext_modulus,
+		);
+		encrypt_lwe_ciphertext_with_public_key_deterministic(
+		    &small_lwe_pk,
+		    &mut key_switch_ct_deterministic,
+		    noisy_message,
+		    &key_switch_mask.binary_random_vector,
+		    // key_switch_mask.binary_random_vector,
+		);
+        let mut diff_plaintext = expected_plaintext.0;
+        diff_plaintext = diff_plaintext.wrapping_sub(noisy_message.0);
+        println!("1: expected_plaintext: {:?}, noisy_message: {:?}, diff: {:?}", expected_plaintext, noisy_message, diff_plaintext);
+        println!("2: expected_plaintext: {:?}, noisy_message: {:?}, diff: {:?}", expected_plaintext.0 / delta, noisy_message.0 / delta, diff_plaintext / delta);
+        assert_eq!(key_switch_ct, key_switch_ct_deterministic);
+		println!("Deterministic programmable bootstrapping: correct");
+
+		// Decrypt the PBS multiplication result
+		// let pbs_multiplication_plaintext: Plaintext<u64> =
+		//     decrypt_lwe_ciphertext(&big_lwe_sk, &pbs_multiplication_ct);
+		let key_switch_plaintext = decrypt_lwe_ciphertext(&small_lwe_sk, &key_switch_ct);
+
+		// Create a SignedDecomposer to perform the rounding of the decrypted plaintext
+		// We pass a DecompositionBaseLog of 5 and a DecompositionLevelCount of 1 indicating we want to
+		// round the 5 MSB, 1 bit of padding plus our 4 bits of message
+		let signed_decomposer =
+		    SignedDecomposer::new(DecompositionBaseLog(5), DecompositionLevelCount(1));
+
+		// Round and remove our encoding
+		let key_switch_result: u64 =
+		    signed_decomposer.closest_representable(key_switch_plaintext.0) / delta;
+		// let pbs_multiplication_result: u64 =
+		//     signed_decomposer.closest_representable(pbs_multiplication_plaintext.0) / delta;
+
+		println!("Checking result...");
+		assert_eq!(expected_output_message, key_switch_result);
+		// assert_eq!(6, pbs_multiplication_result);
+		println!(
+		    "Multiplication via PBS, followed by key switch result is correct! Expected {expected_output_message}, got {key_switch_result}"
+		    // "Multiplication via PBS, followed by key switch result is correct! Expected 6, got {pbs_multiplication_result}"
+		);
+	}
+}
+
+fn test_save_on_file_keygen(
+	client_key_path: &String,
+    server_key_path: &String,
+    output_lwe_path: &String,
+    ksk_mask_vector_path: &String,
+    ksk_msg_vector_path: &String,
+    server_pk_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ConfigBuilder::with_custom_parameters(BLOCK_PARAMS).build();
+    // let (client_key, server_key) = generate_keys(config);
+    let (client_key, server_key, ksk_mask_vector, ksk_msg_vector, server_pk) = generate_keys_with_public_key_ret_noise(config);
+
+    let (integer_ck, _, _, _) = client_key.clone().into_raw_parts();
+    let shortint_ck = integer_ck.into_raw_parts();
+    assert!(BLOCK_PARAMS.encryption_key_choice == EncryptionKeyChoice::Big);
+    let (glwe_secret_key, _, parameters) = shortint_ck.into_raw_parts();
+    let lwe_secret_key = glwe_secret_key.into_lwe_secret_key();
+
+    println!("client_key: {:?}", client_key);
+
+    // let client_key_path = dir_path.clone().push_str("/client_key");
+    // let server_key_path = dir_path.clone().push_str("/server_key");
+    // let output_lwe_path = dir_path.clone().push_str("/output_key");
+    write_keys(
+        client_key_path,
+        server_key_path,
+        output_lwe_path,
+        ksk_mask_vector_path,
+        ksk_msg_vector_path,
+        server_pk_path,
+        Some(client_key),
+        Some(server_key),
+        Some(lwe_secret_key),
+        Some(ksk_mask_vector),
+        Some(ksk_msg_vector),
+        Some(server_pk),
+    )?;
+    Ok(())
+
+}
+
+fn keygen_from_lwe(lwe_sk_path: &String) -> ClientKey {
+    let lwe_sk = load_lwe_sk(lwe_sk_path);
+    println!("lwe_sk: {:?}", lwe_sk);
+
+    let shortint_key =
+        tfhe::shortint::ClientKey::try_from_lwe_encryption_key(lwe_sk, BLOCK_PARAMS).unwrap();
+    // let client_key = ClientKey::from_raw_parts(shortint_key.into(), None, None);
+    let client_key = ClientKey::from_raw_parts(shortint_key.into(), None, None, Tag::default());
+    client_key
+}
+
+fn test_save_on_file_partial_keygen(
+	client_key_path: &String,
+    server_key_path: &String,
+    output_lwe_path: &String,
+    ksk_mask_vector_path: &String,
+    ksk_msg_vector_path: &String,
+    server_pk_path: &String,
+    concrete_sk_lwe_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ConfigBuilder::with_custom_parameters(BLOCK_PARAMS).build();
+	println!("config: {:?}", config);
+
+    let client_key = keygen_from_lwe(concrete_sk_lwe_path);
+
+    let (integer_ck, _, _, _) = client_key.clone().into_raw_parts();
+    let shortint_ck = integer_ck.into_raw_parts();
+    assert!(BLOCK_PARAMS.encryption_key_choice == EncryptionKeyChoice::Big);
+    let (glwe_secret_key, lwe_secret_key, parameters) = shortint_ck.into_raw_parts();
+    // println!("glwe_secret_key: {:?}", glwe_secret_key);
+    // println!("lwe_secret_key: {:?}", lwe_secret_key);
+
+    // let server_key = client_key.generate_server_key();
+    let (server_key, ksk_mask_vector, ksk_msg_vector, server_pk) = client_key.generate_server_key_with_public_key_ret_noise();
+    // println!("ksk_mask_vector: {}", ksk_mask_vector.binary_random_vector);
+    println!("ksk_msg_vector: {:?}", ksk_msg_vector);
+    let lwe_secret_key = load_lwe_sk(concrete_sk_lwe_path);
+    write_keys(
+        client_key_path,
+        server_key_path,
+        output_lwe_path,
+        ksk_mask_vector_path,
+        ksk_msg_vector_path,
+        server_pk_path,
+        Some(client_key),
+        Some(server_key),
+        Some(lwe_secret_key),
+        Some(ksk_mask_vector),
+        Some(ksk_msg_vector),
+        Some(server_pk),
+    )?;
+    Ok(())
+
+}
+
+fn parse_ct(ct: &FheUint8) -> RadixCiphertext {
+    let (ct_radix, ct_id, ct_tag) = ct.clone().into_raw_parts();
+    // println!("ct_radix: {:?}", ct_radix);
+    // println!("ct_id: {:?}", ct_id);
+    // println!("ct_tag: {:?}", ct_tag);
+    // let ct_radix_blocks = ct_radix.blocks;
+    // let ct_rand_blocks_len = ct_radix_blocks.len();
+    // println!("ct_radix_blocks_len: {:?}", ct_rand_blocks_len);
+    // for ct_radix_block in ct_radix_blocks.iter() {
+	//     println!("ct_radix_block: {:?}", ct_radix_block);
+	//     let ct_radix_block_ct = &ct_radix_block.ct;
+	//     let ct_radix_block_degree = ct_radix_block.degree;
+	//     let ct_radix_block_message_modulus = ct_radix_block.message_modulus;
+	//     let ct_radix_block_carry_modulus = ct_radix_block.carry_modulus;
+	//     let ct_radix_block_pbs_order = ct_radix_block.pbs_order;
+	//     println!("ct_radix_block_ct: {:?}", ct_radix_block_ct);
+	//     println!("ct_radix_block_degree: {:?}", ct_radix_block_degree);
+	//     println!("ct_radix_block_message_modulus: {:?}", ct_radix_block_message_modulus);
+	//     println!("ct_radix_block_carry_modulus: {:?}", ct_radix_block_carry_modulus);
+	//     println!("ct_radix_block_pbs_order: {:?}", ct_radix_block_pbs_order);
+    // }
+    ct_radix
+}
+
+fn test_save_on_file_encrypt(
+    // msg: u8,
+    msg: u64,
+    client_key_path: &String,
+    ciphertext_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> {
+
+    let client_key = load_client_key(client_key_path);
+    let (integer_ck, _, _, _) = client_key.clone().into_raw_parts();
+    let shortint_ck = integer_ck.into_raw_parts();
+    assert!(BLOCK_PARAMS.encryption_key_choice == EncryptionKeyChoice::Big);
+    let (_, lwe_secret_key, parameters) = shortint_ck.into_raw_parts();
+    let lwe_dimension = parameters.lwe_dimension();
+    let lwe_noise_distribution = parameters.lwe_noise_distribution();
+    let message_modulus = parameters.message_modulus();
+    let encoding :u32 = u64::BITS - (message_modulus.0 as u32);
+
+    let ct = FheUint8::encrypt(msg, &client_key);
+    // parse_ct(&ct);
+    serialize_fheuint8(ct, ciphertext_path);
+
+    // // Create the PRNG
+    // let mut seeder = new_seeder();
+    // let seeder = seeder.as_mut();
+    // let mut encryption_generator =
+    //     EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+
+    // // Create the plaintext
+    // let plaintext = Plaintext(msg << encoding);
+
+    // // Create a new LweCiphertext
+    // let mut ct = LweCiphertext::new(
+    //     0u64,
+    //     lwe_dimension.to_lwe_size(),
+    //     CiphertextModulus::new_native(),
+    // );
+
+    // encrypt_lwe_ciphertext(
+    //     &lwe_secret_key,
+    //     &mut ct,
+    //     plaintext,
+    //     lwe_noise_distribution,
+    //     &mut encryption_generator,
+    // );
+    // println!("ct: {:?}", ct);
+
+    // serialize_lwe_ciphertext(&ct, ciphertext_path);
+
+    Ok(())
+}
+
+fn test_load_from_file_decrypt(
+    client_key_path: &String,
+    ciphertext_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    
+    let client_key = load_client_key(client_key_path);
+
+    let fheuint = deserialize_fheuint8(ciphertext_path);
+    let result: u8 = fheuint.decrypt(&client_key);
+    println!("result: {}", result);
+
+    Ok(())
+}
+
+fn test_load_from_file_decrypt_unwrapped<T>(
+    client_key_path: &String,
+    ciphertext_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> 
+where 
+	T: RecomposableFrom<u64> + UnsignedNumeric
+{
+    
+    let client_key = load_client_key(client_key_path);
+
+    let fheuint = deserialize_fheuint8(ciphertext_path);
+
+    println!("Decryption unwrapped");
+    let (integer_ck, _, _, _) = client_key.clone().into_raw_parts();
+    let shortint_ck = integer_ck.into_raw_parts();
+    assert!(BLOCK_PARAMS.encryption_key_choice == EncryptionKeyChoice::Big);
+    let (glwe_secret_key, lwe_secret_key, parameters) = shortint_ck.clone().into_raw_parts();
+    let message_modulus = parameters.message_modulus();
+    let carry_modulus = parameters.carry_modulus();
+    let encoding :u32 = u64::BITS - ((message_modulus.0.ilog2() + carry_modulus.0.ilog2()) as u32);
+    let radix_ct = parse_ct(&fheuint);
+
+    let bits_in_block = message_modulus.0.ilog2();
+    let mut recomposer = BlockRecomposer::<T>::new(bits_in_block);
+
+    for encrypted_block in radix_ct.blocks.iter() {
+
+        // let decrypted_block = tfhe::shortint::ClientKey::decrypt_message_and_carry(&shortint_ck, encrypted_block);
+        // let decrypted_u64: u64 = tfhe::shortint::ClientKey::decrypt_no_decode(&shortint_ck, encrypted_block);
+        let lwe_decryption_key = match encrypted_block.pbs_order {
+            PBSOrder::KeyswitchBootstrap => glwe_secret_key.as_lwe_secret_key(),
+            PBSOrder::BootstrapKeyswitch => lwe_secret_key.as_view(),
+        };
+        let decrypted_u64: u64 = decrypt_lwe_ciphertext(&lwe_decryption_key, &encrypted_block.ct).0;
+
+        let delta = (1_u64 << 63)
+            / (parameters.message_modulus().0 * parameters.carry_modulus().0);
+
+        //The bit before the message
+        let rounding_bit = delta >> 1;
+
+        //compute the rounding bit
+        let rounding = (decrypted_u64 & rounding_bit) << 1;
+
+        let decrypted_block = (decrypted_u64.wrapping_add(rounding)) / delta;
+    	
+    	println!("decrypted_block: {:?}", decrypted_block);
+        if !recomposer.add_unmasked(decrypted_block) {
+            // End of T::BITS reached no need to try more
+            // recomposition
+            break;
+        };
+    }
+
+    let cleartext = recomposer.value();
+    println!("cleartext: {:?}", cleartext);
+
+    Ok(())
+}
+
+// fn test_load_from_file_recrypt<T>(
+fn test_load_from_file_recrypt(
+    server_key_path: &String,
+    ksk_mask_vector_path: &String,
+    ksk_msg_vector_path: &String,
+    server_pk_path: &String,
+    ciphertext_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> 
+// where 
+// 	T: RecomposableFrom<u64> + UnsignedNumeric
+{
+    
+    let server_key = load_server_key(server_key_path);
+    let (integer_sk, _, _, _, _) = server_key.into_raw_parts();
+    let shortint_sk = integer_sk.into_raw_parts();
+    let ksk = shortint_sk.key_switching_key;
+    let ciphertext_modulus = shortint_sk.ciphertext_modulus;
+    let output_lwe_size = ksk.output_lwe_size();
+    // println!("ksk: {:?}", ksk);
+
+    let ksk_mask_vector = load_ksk_mask_vector(ksk_mask_vector_path);
+    let ksk_msg_vector = load_ksk_msg_vector(ksk_msg_vector_path);
+
+    let server_pk = load_server_pk(server_pk_path);
+
+    let fheuint = deserialize_fheuint8(ciphertext_path);
+
+    println!("Testing recryption");
+    let radix_ct = parse_ct(&fheuint);
+
+    for encrypted_block in radix_ct.blocks.iter() {
+
+    	let pbs_multiplication_ct = &encrypted_block.ct;
+
+		// Allocate the LWeCiphertext to store the result of the key switch
+		let mut key_switch_ct = LweCiphertext::new(
+		    0u64,
+		    output_lwe_size,
+		    ciphertext_modulus,
+		);
+		println!("Key switching...");
+		keyswitch_lwe_ciphertext(&ksk, &pbs_multiplication_ct, &mut key_switch_ct);
+		let (key_switch_mask, noisy_message) = keyswitch_lwe_ciphertext_ret_mask(&ksk, &pbs_multiplication_ct, &mut key_switch_ct, &ksk_mask_vector, &ksk_msg_vector);
+
+		// Test if deterministic encryption matches for key_switch_ct
+		let mut key_switch_ct_deterministic = LweCiphertext::new(
+		    0u64,
+		    output_lwe_size,
+		    ciphertext_modulus,
+		);
+		encrypt_lwe_ciphertext_with_public_key_deterministic(
+		    &server_pk,
+		    &mut key_switch_ct_deterministic,
+		    noisy_message,
+		    &key_switch_mask.binary_random_vector,
+		    // key_switch_mask.binary_random_vector,
+		);
+        assert_eq!(key_switch_ct, key_switch_ct_deterministic);
+    }
+
+    Ok(())
+}
+
+fn fhe_nizk(
+    server_key_path: &String,
+    ksk_mask_vector_path: &String,
+    ksk_msg_vector_path: &String,
+    server_pk_path: &String,
+    ciphertext_path: &String,
+    random_messages_path: &String,
+    random_set_path: &String,
+) -> Result<(), Box<dyn std::error::Error>> 
+// where 
+// 	T: RecomposableFrom<u64> + UnsignedNumeric
+{
+    
+    let server_key = load_server_key(server_key_path);
+    let (integer_sk, _, _, _, _) = server_key.into_raw_parts();
+    let shortint_sk = integer_sk.into_raw_parts();
+    let ksk = shortint_sk.key_switching_key;
+    let ciphertext_modulus = shortint_sk.ciphertext_modulus;
+    let message_modulus = shortint_sk.message_modulus;
+    let carry_modulus = shortint_sk.carry_modulus;
+    let output_lwe_size = ksk.output_lwe_size();
+    // println!("ksk: {:?}", ksk);
+
+    let ksk_mask_vector = load_ksk_mask_vector(ksk_mask_vector_path);
+    let ksk_msg_vector = load_ksk_msg_vector(ksk_msg_vector_path);
+
+    let server_pk = load_server_pk(server_pk_path);
+
+    let fheuint = deserialize_fheuint8(ciphertext_path);
+
+    // // Attempt to load random messages
+    // match read_csv_into_u64_vector(random_messages_path) {
+    //     Ok(random_messages) => println!("random_messages: {:?}", random_messages),
+    //     Err(e) => eprintln!("Error loading random messages: {}", e),
+    // }
+
+    // // Attempt to load random set
+    // match read_csv_into_u64_vector(random_set_path) {
+    //     Ok(random_set) => println!("random_set: {:?}", random_set),
+    //     Err(e) => eprintln!("Error loading random set: {}", e),
+    // }
+
+    let random_messages = read_csv_into_u64_vector(random_messages_path)?;
+    // println!("random_messages: {:?}", random_messages);
+    let random_set = read_csv_into_u64_vector(random_set_path)?;
+    // println!("random_set: {:?}", random_set);
+
+    // NIZK Prover below.
+    println!("Doing NIZK Proof");
+
+	// let guard = pprof::ProfilerGuard::new(100).unwrap();
+
+	let prover_st= Instant::now();
+    
+	let radix_ct = parse_ct(&fheuint);
+
+    let num_blocks = radix_ct.blocks.len();
+	println!("output_lwe_size: {:?}", output_lwe_size);
+	println!("ciphertext_modulus: {:?}", ciphertext_modulus);
+	println!("num_blocks: {:?}", num_blocks);
+	println!("random_messages.len(): {:?}", random_messages.len());
+	let mut lwe_vector = vec![
+						vec![
+							LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+							num_blocks];
+						random_messages.len()
+					];
+
+					
+	// println!("Time for preparing lwe_vector: {:.3?}", prover_st.elapsed());
+	let (msg_dict_opened, randomness_dict_opened, msg_dict_unopened, randomness_dict_unopened, key_switch_ct_vector) = 
+		// sequential_prover
+		parallel_prover
+			(
+				&mut lwe_vector,
+				&fheuint,
+				&random_messages,
+				&random_set,
+				&ksk,
+				&ksk_mask_vector,
+				&ksk_msg_vector,
+				&server_pk,
+				output_lwe_size,
+				ciphertext_modulus,
+				message_modulus,
+				carry_modulus,
+			);
+
+	let prover_time= prover_st.elapsed();
+
+	// if let Ok(report) = guard.report().build() {
+	// 	let file = std::fs::File::create("flame.svg").unwrap();
+	// 	report.flamegraph(file).unwrap();
+	// }
+
+	// println!("random_set: {:?}", random_set);
+	// println!("msg_dict_opened: {:?}", msg_dict_opened);
+	// NIZK Prover ends here.
+	// The proof consists of lwe_vector, msg_dict_opened, randomness_dict_opened, msg_dict_unopened, randomness_dict_unopened.
+
+	// NIZK Verifier below.
+	// Crucically all operations are public key beyond this point.
+    println!("Doing NIZK Verfication");
+
+	let verifier_st= Instant::now();
+
+    // let mut flag = true;
+
+    // for i in 0..lwe_vector.len() {
+    //     if random_set[i] == 0 {
+	// 		// let local_st = Instant::now();
+	// 		// opened (read-only compare)
+	// 		if let (Some(m), Some(r)) = (msg_dict_opened.get(&i), randomness_dict_opened.get(&i)) {
+	// 			let ct = &lwe_vector[i];
+	// 			debug_assert_eq!(ct.len(), m.len());
+	// 			debug_assert_eq!(ct.len(), r.len());
+
+	// 			let ok = ct
+	// 				.par_iter()
+	// 				// .with_min_len(4)   // hint: don’t split below 2 items per task
+	// 				.zip(m.par_iter())
+	// 				.zip(r.par_iter())
+	// 				.map_init(
+	// 					|| LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus), // per-thread scratch
+	// 					|scratch, ((ct_j, &m_j), r_j)| {
+	// 						// Prefer in-place zero if your type supports it (faster than realloc):
+	// 						// scratch.as_mut_tensor().fill_with(|| 0u64);
+	// 						// *scratch = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+
+	// 						encrypt_lwe_ciphertext_with_public_key_deterministic(
+	// 							&server_pk,
+	// 							scratch,
+	// 							Plaintext(m_j),
+	// 							&r_j.binary_random_vector,
+	// 						);
+	// 						ct_j == scratch
+	// 					},
+	// 				)
+	// 				.all(|b| b);
+
+	// 			if !ok { flag = false; }
+	// 		} else { flag = false; }
+	// 		// println!("Time for opened set {}: {:.3?}", i, local_st.elapsed());
+    //     } else {
+	// 		// let local_st = Instant::now();
+	// 		// unopened (mutating)
+	// 		if let (Some(m), Some(r)) = (msg_dict_unopened.get(&i), randomness_dict_unopened.get(&i)) {
+	// 			let ct = &mut lwe_vector[i];
+	// 			debug_assert_eq!(ct.len(), m.len());
+	// 			debug_assert_eq!(ct.len(), r.len());
+	// 			debug_assert_eq!(ct.len(), key_switch_ct_vector.len());
+
+	// 			let ok = ct
+	// 				.par_iter_mut()
+	// 				// .with_min_len(4)   // hint: don’t split below 2 items per task
+	// 				.zip(m.par_iter())
+	// 				.zip(r.par_iter())
+	// 				.zip(key_switch_ct_vector.par_iter())
+	// 				.map_init(
+	// 					|| LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus), // per-thread scratch
+	// 					|scratch, (((ct_j, &m_j), r_j), ks_j)| {
+	// 						// scratch.as_mut_tensor().fill_with(|| 0u64);
+	// 						// *scratch = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+	// 						encrypt_lwe_ciphertext_with_public_key_deterministic(
+	// 							&server_pk,
+	// 							scratch,
+	// 							Plaintext(m_j),
+	// 							&r_j.binary_random_vector,
+	// 						);
+	// 						lwe_ciphertext_add_assign(ct_j, ks_j);
+	// 						ct_j == scratch
+	// 					},
+	// 				)
+	// 				.all(|b| b);
+
+	// 			if !ok { flag = false; }
+	// 		} else { flag = false; }
+	// 		// println!("Time for unopened set {}: {:.3?}", i, local_st.elapsed());
+    //     }
+    // }
+
+    // assert!(flag);
+
+
+	// parallel_verify(
+	// sequential_verify(
+	// outer_sequential_inner_parallel_verify(
+	// outer_sequential_inner_parallel_verify_v2(
+	verify_two_phase(
+	// verify_with_batched_encrypt(
+	// verify_one_big_batch(
+		&mut lwe_vector,
+		&random_set,
+		&msg_dict_opened,
+		&randomness_dict_opened,
+		&msg_dict_unopened,
+		&randomness_dict_unopened,
+		&key_switch_ct_vector,
+		&server_pk,
+		output_lwe_size,
+		ciphertext_modulus,
+	)?;
+
+
+	let verifier_time= verifier_st.elapsed();
+
+	println!("Prover2\tVerifier2");
+    println!("{:.3?}\t{:.3?}", prover_time.as_secs_f64(), verifier_time.as_secs_f64());
+
+
+
+    Ok(())
+}
+
+fn sequential_prover(
+	lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,	
+	fheuint: &FheUint8,
+	random_messages: &Vec<u64>,
+	random_set: &Vec<u64>,
+	ksk: &LweKeyswitchKeyOwned<u64>,
+	ksk_mask_vector: &Vec<Vec<PublicKeyRandomVectors<u64>>>,
+	ksk_msg_vector: &Vec<PlaintextList<Vec<u64>>>,
+	server_pk: &LwePublicKeyOwned<u64>,
+	output_lwe_size: LweSize,
+	ciphertext_modulus: CiphertextModulus<u64>,
+	message_modulus: MessageModulus,
+	carry_modulus: CarryModulus,
+) -> (
+	HashMap<usize, Vec<u64>>,
+	HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	HashMap<usize, Vec<u64>>,
+	HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	Vec<LweCiphertext<Vec<u64>>>,
+) {
+	// let mut start_time = Instant::now();
+
+	let radix_ct = parse_ct(&fheuint);
+
+    let num_blocks = radix_ct.blocks.len();
+    let mut random_messages_decomposed = vec![
+	    									vec![0u64; num_blocks];
+	    									random_messages.len()
+	    								];
+    let bits_per_block = message_modulus.0.ilog2();
+	for i in 0..random_messages.len() {
+		random_messages_decomposed[i] = BlockDecomposer::new(random_messages[i], bits_per_block)
+		            .iter_as::<u64>()
+		            .take(num_blocks)
+		            .collect::<Vec<_>>();
+			        // .chain(std::iter::repeat(0u64))
+			        // .take(num_blocks);
+	    // let clear_block_iterator =
+	    //     create_clear_radix_block_iterator(message, message_modulus, num_blocks);
+	    // random_messages_decomposed[i] = clear_block_iterator.collect::<Vec<_>>();
+		// println!("random_messages[{:?}]: {:?}", i, random_messages[i]);
+		// println!("random_messages_decomposed[{:?}]: {:?}", i, random_messages_decomposed[i]);
+	}
+
+	// println!("Time for decomposition: {:.3?}", start_time.elapsed());
+	// start_time = Instant::now();
+
+	let pk_random_vector_len : u64 = ksk_mask_vector[0][0].binary_random_vector.len().try_into().unwrap();
+    let mut ct_mask_vector = vec![
+    						PublicKeyRandomVectors::new(0u64, pk_random_vector_len);
+    						num_blocks
+    						];
+    let mut ct_noisy_message_vector = vec![
+    									// Plaintext(0);
+    									0u64;
+    									num_blocks
+    									];
+	// println!("Time for preparing ct vectors: {:.3?}", start_time.elapsed());
+	// start_time = Instant::now();
+
+	// Allocate the LWeCiphertext to store the result of the key switch
+	let mut key_switch_ct_vector = vec![
+								LweCiphertext::new(
+								    0u64,
+								    output_lwe_size,
+								    ciphertext_modulus,
+							    );
+							    num_blocks
+							];
+
+	for (((encrypted_block, key_switch_mask),  noisy_message), mut key_switch_ct)
+    	in radix_ct.blocks
+    		.iter()
+    		.zip(ct_mask_vector.iter_mut())
+    		.zip(ct_noisy_message_vector.iter_mut())
+    		.zip(key_switch_ct_vector.iter_mut())
+    {
+
+    	let pbs_multiplication_ct = &encrypted_block.ct;
+
+		// println!("Key switching...");
+		keyswitch_lwe_ciphertext(&ksk, &pbs_multiplication_ct, &mut key_switch_ct);
+		// let (key_switch_mask, noisy_message) = keyswitch_lwe_ciphertext_ret_mask(&ksk, &pbs_multiplication_ct, &mut key_switch_ct, &ksk_mask_vector, &ksk_msg_vector);
+		let (tmp_key_switch_mask, tmp_noisy_message) = keyswitch_lwe_ciphertext_ret_mask(&ksk, &pbs_multiplication_ct, &mut key_switch_ct, &ksk_mask_vector, &ksk_msg_vector);
+		*key_switch_mask = tmp_key_switch_mask;
+		*noisy_message = tmp_noisy_message.0;
+    }
+	// println!("Time for preparing key_switch_ct_vector: {:.3?}", start_time.elapsed());
+	// start_time = Instant::now();
+
+    let delta = (1_u64 << 63)
+        / (message_modulus.0 * carry_modulus.0);
+
+	// Create the PRNG
+	let mut seeder = new_seeder();
+	let seeder = seeder.as_mut();
+	// let mut encryption_generator =
+	//     EncryptionRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed(), seeder);
+	let mut secret_generator = SecretRandomGenerator::<DefaultRandomGenerator>::new(seeder.seed());
+	// println!("Time for preparing PRNG: {:.3?}", start_time.elapsed());
+
+    // encrypt random messages and save their random coins
+    // let mut lwe_vector = vec![
+	// 						vec![
+	// 							LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+	// 							num_blocks];
+	// 						random_messages.len()
+	// 					];
+	// let enc_rnd_st = Instant::now();
+	let mut random_messages_decomposed_randomness = vec![
+														vec![
+															PublicKeyRandomVectors::new(0u64, pk_random_vector_len);
+															num_blocks];
+														random_messages.len()
+													];
+    for ((message_decomposed_chunk, mut message_decomposed_randomness_chunk), mut lwe_chunk) 
+    	in random_messages_decomposed
+	    	.iter()
+	    	.zip(random_messages_decomposed_randomness.iter_mut())
+	    	.zip(lwe_vector.iter_mut())
+    {
+    	for ((message_entry, mut message_randomness_entry), mut lwe_entry) 
+    		in message_decomposed_chunk
+    			.iter()
+    			.zip(message_decomposed_randomness_chunk.iter_mut())
+    			.zip(lwe_chunk.iter_mut())
+    	{
+			let plaintext = Plaintext(message_entry * delta);
+			// Create a new LweCiphertext
+			*message_randomness_entry = encrypt_lwe_ciphertext_with_public_key_ret_mask(
+			    &server_pk,
+			    &mut lwe_entry,
+			    plaintext,
+			    &mut secret_generator,
+			);
+    	}
+    }
+	// println!("Time for encryption of random messages: {:.3?}", enc_rnd_st.elapsed());
+
+    // create opened and unopened sets
+	// let sets_st = Instant::now();
+	let mut msg_dict_opened = HashMap::new();
+	let mut randomness_dict_opened = HashMap::new();
+	let mut msg_dict_unopened = HashMap::new();
+	let mut randomness_dict_unopened = HashMap::new();
+	for i in 0..random_messages.len() {
+		if random_set[i] == 0 {
+			// opened set
+			slice_wrapping_scalar_mul_assign(random_messages_decomposed[i].as_mut(), delta);
+			msg_dict_opened.insert(i, random_messages_decomposed[i].clone());
+			randomness_dict_opened.insert(i, random_messages_decomposed_randomness[i].clone());
+		} else {
+			// unopened set
+			slice_wrapping_scalar_mul_assign(random_messages_decomposed[i].as_mut(), delta);
+			slice_wrapping_add_assign(random_messages_decomposed[i].as_mut(), ct_noisy_message_vector.as_ref());
+			msg_dict_unopened.insert(i, random_messages_decomposed[i].clone());
+			for j in 0..num_blocks {
+				slice_wrapping_add_assign(random_messages_decomposed_randomness[i][j].binary_random_vector.as_mut(), ct_mask_vector[j].binary_random_vector.as_ref())
+			}
+			randomness_dict_unopened.insert(i, random_messages_decomposed_randomness[i].clone());
+		}
+	}
+	// println!("Time for creating sets: {:.3?}", sets_st.elapsed());
+
+	(msg_dict_opened, randomness_dict_opened, msg_dict_unopened, randomness_dict_unopened, key_switch_ct_vector)
+}
+
+#[inline]
+fn seed_from_base_and_tid(base: u64, tid: u64) -> Seed {
+    #[inline]
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+    let s0 = splitmix64(base ^ tid);
+    let s1 = splitmix64(s0);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&s0.to_le_bytes());
+    bytes[8..].copy_from_slice(&s1.to_le_bytes());
+    Seed(u128::from_le_bytes(bytes))
+}
+
+fn parallel_prover(
+	lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,	
+	fheuint: &FheUint8,
+	random_messages: &Vec<u64>,
+	random_set: &Vec<u64>,
+	ksk: &LweKeyswitchKeyOwned<u64>,
+	ksk_mask_vector: &Vec<Vec<PublicKeyRandomVectors<u64>>>,
+	ksk_msg_vector: &Vec<PlaintextList<Vec<u64>>>,
+	server_pk: &LwePublicKeyOwned<u64>,
+	output_lwe_size: LweSize,
+	ciphertext_modulus: CiphertextModulus<u64>,
+	message_modulus: MessageModulus,
+	carry_modulus: CarryModulus,
+) -> (
+	HashMap<usize, Vec<u64>>,
+	HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	HashMap<usize, Vec<u64>>,
+	HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	Vec<LweCiphertext<Vec<u64>>>,
+) {
+	// let mut start_time = Instant::now();
+
+	let radix_ct = parse_ct(&fheuint);
+
+    let num_blocks = radix_ct.blocks.len();
+    let mut random_messages_decomposed = vec![
+	    									vec![0u64; num_blocks];
+	    									random_messages.len()
+	    								];
+    let bits_per_block = message_modulus.0.ilog2();
+	for i in 0..random_messages.len() {
+		random_messages_decomposed[i] = BlockDecomposer::new(random_messages[i], bits_per_block)
+		            .iter_as::<u64>()
+		            .take(num_blocks)
+		            .collect::<Vec<_>>();
+			        // .chain(std::iter::repeat(0u64))
+			        // .take(num_blocks);
+	    // let clear_block_iterator =
+	    //     create_clear_radix_block_iterator(message, message_modulus, num_blocks);
+	    // random_messages_decomposed[i] = clear_block_iterator.collect::<Vec<_>>();
+		// println!("random_messages[{:?}]: {:?}", i, random_messages[i]);
+		// println!("random_messages_decomposed[{:?}]: {:?}", i, random_messages_decomposed[i]);
+	}
+
+	// println!("Time for decomposition: {:.3?}", start_time.elapsed());
+	// start_time = Instant::now();
+
+	let pk_random_vector_len : u64 = ksk_mask_vector[0][0].binary_random_vector.len().try_into().unwrap();
+    let mut ct_mask_vector = vec![
+    						PublicKeyRandomVectors::new(0u64, pk_random_vector_len);
+    						num_blocks
+    						];
+    let mut ct_noisy_message_vector = vec![
+    									// Plaintext(0);
+    									0u64;
+    									num_blocks
+    									];
+	// println!("Time for preparing ct vectors: {:.3?}", start_time.elapsed());
+	// start_time = Instant::now();
+
+	// Allocate the LWeCiphertext to store the result of the key switch
+	let mut key_switch_ct_vector = vec![
+								LweCiphertext::new(
+								    0u64,
+								    output_lwe_size,
+								    ciphertext_modulus,
+							    );
+							    num_blocks
+							];
+
+	// parallel key switching with noise and mask extraction
+	radix_ct.blocks
+		.par_iter()
+		.zip(ct_mask_vector.par_iter_mut())
+		.zip(ct_noisy_message_vector.par_iter_mut())
+		.zip(key_switch_ct_vector.par_iter_mut())
+		.for_each(|(((encrypted_block, key_switch_mask), noisy_msg), key_switch_ct)| {
+			let (mask, nm) = keyswitch_lwe_ciphertext_ret_mask(
+				&ksk,
+				&encrypted_block.ct,
+				key_switch_ct,
+				&ksk_mask_vector,
+				&ksk_msg_vector,
+			);
+			*key_switch_mask = mask;
+			*noisy_msg = nm.0;
+		});
+	// println!("Time for preparing key_switch_ct_vector: {:.3?}", start_time.elapsed());
+
+	// let enc_rnd_st = Instant::now();
+	let mut random_messages_decomposed_randomness = vec![
+														vec![
+															PublicKeyRandomVectors::new(0u64, pk_random_vector_len);
+															num_blocks];
+														random_messages.len()
+													];
+
+	// Precompute once
+	let delta = (1_u64 << 63) / (message_modulus.0 * carry_modulus.0);
+	let n_msgs = random_messages.len();
+
+	// Derive a reproducible base seed from your seeder
+	// let seed_bytes = new_seeder().seed().as_bytes(); // &[u8]
+	// let mut arr = [0u8; 8];
+	// arr.copy_from_slice(&seed_bytes[..8]);
+	// let base_seed = u64::from_le_bytes(arr);
+	// let base_seed: u64 = 0xDEADBEEF;
+	let base_seed: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+
+
+	// parallel over messages: each task gets &mut rows it can mutate
+	lwe_vector
+		.par_iter_mut()                                     // &mut [LweCiphertext<_>] for message i
+		.zip(random_messages_decomposed_randomness.par_iter_mut()) // &mut [PublicKeyRandomVectors<_>]
+		.enumerate()
+		.for_each_init(
+			// per-thread RNG (don’t share one RNG across threads)
+			|| {
+				// one SecretRandomGenerator per Rayon worker (thread-local)
+				let tid = rayon::current_thread_index().unwrap_or(0) as u64;
+				let seed = seed_from_base_and_tid(base_seed, tid);
+				SecretRandomGenerator::<DefaultRandomGenerator>::new(seed)
+			},
+			|rng, (i, (lwe_row, rnd_row))| {
+				// build decomposed, scaled blocks for this message i
+				let mut blocks: Vec<u64> = BlockDecomposer::new(random_messages[i], bits_per_block)
+					.iter_as::<u64>()
+					.take(lwe_row.len()) // == num_blocks
+					.collect();
+				slice_wrapping_scalar_mul_assign(blocks.as_mut(), delta);
+
+				// encrypt all blocks for message i
+				for j in 0..lwe_row.len() {
+					let pt = Plaintext(blocks[j]);
+					let mask = encrypt_lwe_ciphertext_with_public_key_ret_mask(
+						&server_pk,
+						&mut lwe_row[j],                 // OK: we own this row mutably
+						pt,
+						rng,                              // thread-local RNG
+					);
+					rnd_row[j] = mask;                   // OK: we own matching randomness row mutably
+				}
+			}
+		);
+	// println!("Time for encryption of random messages: {:.3?}", enc_rnd_st.elapsed());
+
+    // create opened and unopened sets
+	// let sets_st = Instant::now();
+	let mut msg_dict_opened = HashMap::new();
+	let mut randomness_dict_opened = HashMap::new();
+	let mut msg_dict_unopened = HashMap::new();
+	let mut randomness_dict_unopened = HashMap::new();
+	for i in 0..random_messages.len() {
+		if random_set[i] == 0 {
+			// opened set
+			slice_wrapping_scalar_mul_assign(random_messages_decomposed[i].as_mut(), delta);
+			msg_dict_opened.insert(i, random_messages_decomposed[i].clone());
+			randomness_dict_opened.insert(i, random_messages_decomposed_randomness[i].clone());
+		} else {
+			// unopened set
+			slice_wrapping_scalar_mul_assign(random_messages_decomposed[i].as_mut(), delta);
+			slice_wrapping_add_assign(random_messages_decomposed[i].as_mut(), ct_noisy_message_vector.as_ref());
+			msg_dict_unopened.insert(i, random_messages_decomposed[i].clone());
+			for j in 0..num_blocks {
+				slice_wrapping_add_assign(random_messages_decomposed_randomness[i][j].binary_random_vector.as_mut(), ct_mask_vector[j].binary_random_vector.as_ref())
+			}
+			randomness_dict_unopened.insert(i, random_messages_decomposed_randomness[i].clone());
+		}
+	}
+	// println!("Time for creating sets: {:.3?}", sets_st.elapsed());
+
+	(msg_dict_opened, randomness_dict_opened, msg_dict_unopened, randomness_dict_unopened, key_switch_ct_vector)
+}
+
+fn reset_ct(ct: &mut LweCiphertext<Vec<u64>>, size: LweSize, modulus: CiphertextModulus<u64>) {
+    // Prefer a real zeroing API if available, e.g. ct.fill_with_zeroes();
+    *ct = LweCiphertext::new(0u64, size, modulus);
+}
+
+fn parallel_verify(
+	lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+	random_set: &Vec<u64>,
+	msg_dict_opened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_opened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	msg_dict_unopened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_unopened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	key_switch_ct_vector: &Vec<LweCiphertext<Vec<u64>>>,
+	server_pk: &LwePublicKey<Vec<u64>>,
+	output_lwe_size: LweSize,
+	ciphertext_modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>>  {
+	let lwe_vector_len = lwe_vector.len();
+	let opened_msg    : Vec<_> = (0..lwe_vector_len).map(|i| msg_dict_opened.get(&i)).collect();
+	let opened_rand   : Vec<_> = (0..lwe_vector_len).map(|i| randomness_dict_opened.get(&i)).collect();
+	let unopened_msg  : Vec<_> = (0..lwe_vector_len).map(|i| msg_dict_unopened.get(&i)).collect();
+	let unopened_rand : Vec<_> = (0..lwe_vector_len).map(|i| randomness_dict_unopened.get(&i)).collect();
+
+	// Verify the proofs in parallel.
+	let flags: Vec<bool> = lwe_vector
+    .par_iter_mut()                 // parallel, each thread gets &mut to its own slice
+    .enumerate()
+    .map_init(
+		|| server_pk.clone(),
+		|pk, (i, lwe_slice)| {
+	// .map(|(i, lwe_slice)| {
+
+		// let pk = server_pk.clone();
+
+		let mut ok = true;
+
+		// Allocate ONCE per worker (outer i), reuse inside inner loop
+        let mut scratch = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+
+		// let mut encrypt_st: Instant;
+
+
+        if random_set[i] == 0 {
+			let local_st = Instant::now();
+            // verify opened set.
+			match (opened_msg[i], opened_rand[i]) {
+                (Some(message_decomposed_chunk), Some(message_decomposed_randomness_chunk)) => {
+                    for ((message_entry, message_randomness_entry), lwe_entry)
+                        in message_decomposed_chunk
+                            .iter()
+                            .zip(message_decomposed_randomness_chunk.iter())
+                            .zip(lwe_slice.iter())
+                    {
+                        // let mut lwe_entry2 = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+						// reset_ct(&mut scratch, output_lwe_size, ciphertext_modulus);
+						// scratch.as_mut().fill(0u64);
+						let encrypt_st = Instant::now();
+						encrypt_lwe_ciphertext_with_public_key_deterministic(
+                            &pk,
+                            &mut scratch,
+                            Plaintext(*message_entry),
+                            &message_randomness_entry.binary_random_vector,
+                            // message_randomness_entry.binary_random_vector.clone(),
+                        );
+						println!("Time for encryption in opened set {}: {:.3?}", i, encrypt_st.elapsed());
+						if lwe_entry != &scratch {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => ok = false,
+            }
+			println!("Time for opened set {}: {:.3?}", i, local_st.elapsed());
+		} else {
+			let local_st = Instant::now();
+			// verify unopened set.
+            match (unopened_msg[i], unopened_rand[i]) {
+                (Some(message_decomposed_chunk), Some(message_decomposed_randomness_chunk)) => {
+                    for (((message_entry, message_randomness_entry), lwe_entry), key_switch_ct)
+                        in message_decomposed_chunk
+                            .iter()
+                            .zip(message_decomposed_randomness_chunk.iter())
+                            .zip(lwe_slice.iter_mut())
+                            .zip(key_switch_ct_vector.iter()) // unchanged in Step 1
+                    {
+                        // let mut lwe_entry2 = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+						// reset_ct(&mut scratch, output_lwe_size, ciphertext_modulus);
+						// scratch.as_mut().fill(0u64);
+						let encrypt_st = Instant::now();
+                        encrypt_lwe_ciphertext_with_public_key_deterministic(
+                            &pk,
+                            &mut scratch,
+                            Plaintext(*message_entry),
+                            &message_randomness_entry.binary_random_vector,
+                            // message_randomness_entry.binary_random_vector.clone(),
+                        );
+						println!("Time for encryption in unopened set {}: {:.3?}", i, encrypt_st.elapsed());
+                        lwe_ciphertext_add_assign(lwe_entry, key_switch_ct);
+                        if lwe_entry != &scratch {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => ok = false,
+            }
+			println!("Time for unopened set {}: {:.3?}", i, local_st.elapsed());
+        }
+
+        ok
+    })
+    .collect();
+
+	assert!(flags.iter().all(|&b| b));	
+
+	Ok(())
+}
+
+fn sequential_verify(
+	lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+	random_set: &Vec<u64>,
+	msg_dict_opened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_opened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	msg_dict_unopened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_unopened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	key_switch_ct_vector: &Vec<LweCiphertext<Vec<u64>>>,
+	server_pk: &LwePublicKey<Vec<u64>>,
+	output_lwe_size: LweSize,
+	ciphertext_modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>>  {
+	let mut flag = true;
+    for i in 0..lwe_vector.len() {
+		// let mut encrypt_st: Instant;
+
+		if random_set[i] == 0 {
+			// let local_st = Instant::now();
+    		// verify opened set.
+    		if let Some(message_decomposed_chunk) = msg_dict_opened.get(&i) {
+	    		// println!("i={:?} message_decomposed_chunk: {:?}", i, message_decomposed_chunk);
+	    		if let Some(message_decomposed_randomness_chunk) = randomness_dict_opened.get(&i) {
+		    		for ((message_entry, message_randomness_entry), lwe_entry) 
+		    			in message_decomposed_chunk
+		    				.iter()
+		    				.zip(message_decomposed_randomness_chunk.iter()) 
+		    				.zip(lwe_vector[i].iter())
+		    		{
+			    		// println!("i={:?} \t\tmessage_entry: {:?}", i, message_entry);
+						let mut lwe_entry2 = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+						// encrypt_st = Instant::now();
+						encrypt_lwe_ciphertext_with_public_key_deterministic(
+						    &server_pk,
+						    &mut lwe_entry2,
+						    // Plaintext((*message_entry)*delta),
+						    Plaintext(*message_entry),
+						    &message_randomness_entry.binary_random_vector,
+						    // message_randomness_entry.binary_random_vector.clone(),
+						);
+						// println!("Time for encryption in opened set {}: {:.3?}", i, encrypt_st.elapsed());
+						assert_eq!(lwe_entry, &lwe_entry2);
+					}    			
+	    		} else {
+	    			flag = false;
+	    		}
+    		} else {
+    			flag = false;
+    		}
+			// println!("Time for opened set {}: {:.3?}", i, local_st.elapsed());
+    	} else {
+			// let local_st = Instant::now();
+    		// verify unopened set.
+    		if let Some(message_decomposed_chunk) = msg_dict_unopened.get(&i) {
+	    		// println!("i={:?} message_decomposed_chunk: {:?}", i, message_decomposed_chunk);
+	    		if let Some(message_decomposed_randomness_chunk) = randomness_dict_unopened.get(&i) {
+		    		for (((message_entry, message_randomness_entry), mut lwe_entry), key_switch_ct) 
+		    			in message_decomposed_chunk
+		    				.iter()
+		    				.zip(message_decomposed_randomness_chunk.iter()) 
+		    				.zip(lwe_vector[i].iter_mut())
+		    				.zip(key_switch_ct_vector.iter())
+		    		{
+			    		// println!("i={:?} \t\tmessage_entry: {:?}", i, message_entry);
+						let mut lwe_entry2 = LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus);
+						// encrypt_st = Instant::now();
+						encrypt_lwe_ciphertext_with_public_key_deterministic(
+						    &server_pk,
+						    &mut lwe_entry2,
+						    // Plaintext((*message_entry)*delta),
+						    Plaintext(*message_entry),
+						    &message_randomness_entry.binary_random_vector,
+						    // message_randomness_entry.binary_random_vector.clone(),
+						);
+						// println!("Time for encryption in unopened set {}: {:.3?}", i, encrypt_st.elapsed());
+						lwe_ciphertext_add_assign(lwe_entry, key_switch_ct);
+						assert_eq!(lwe_entry, &lwe_entry2);
+					}    			
+	    		} else {
+	    			flag = false;
+	    		}
+    		} else {
+    			flag = false;
+    		}
+			// println!("Time for unopened set {}: {:.3?}", i, local_st.elapsed());
+    	}
+    }
+    assert_eq!(flag, true);
+    // println!("flag: {:?}", flag);
+
+	Ok(())
+}
+
+fn outer_sequential_inner_parallel_verify(
+	lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+	random_set: &Vec<u64>,
+	msg_dict_opened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_opened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	msg_dict_unopened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_unopened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	key_switch_ct_vector: &Vec<LweCiphertext<Vec<u64>>>,
+	server_pk: &LwePublicKey<Vec<u64>>,
+	output_lwe_size: LweSize,
+	ciphertext_modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>>  {
+    let mut flag = true;
+    let chunk = 1; // tune: try 32/64/128
+
+    for i in 0..lwe_vector.len() {
+        if random_set[i] == 0 {
+            // ---------- OPENED: parallel over j with chunks (read-only compare)
+            if let (Some(msg_chunk), Some(rnd_chunk)) =
+                (msg_dict_opened.get(&i), randomness_dict_opened.get(&i))
+            {
+                let lwe_slice = &lwe_vector[i];
+                debug_assert_eq!(lwe_slice.len(), msg_chunk.len());
+                debug_assert_eq!(lwe_slice.len(), rnd_chunk.len());
+
+                let ok = lwe_slice
+                    .par_chunks(chunk)
+                    .zip(msg_chunk.par_chunks(chunk))
+                    .zip(rnd_chunk.par_chunks(chunk))
+                    .map_init(
+                        || LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus), // per-thread scratch
+                        |scratch, ((ct_block, m_block), r_block)| {
+                            // verify this block; return true if all good
+                            for ((ct, &m), r) in ct_block.iter().zip(m_block.iter()).zip(r_block.iter()) {
+                                reset_ct(scratch, output_lwe_size, ciphertext_modulus);
+                                encrypt_lwe_ciphertext_with_public_key_deterministic(
+                                    &server_pk,
+                                    scratch,
+                                    Plaintext(m),
+                                    &r.binary_random_vector,
+                                );
+                                if ct != scratch {
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .all(|b| b);
+
+                if !ok { flag = false; }
+            } else {
+                flag = false;
+            }
+        } else {
+            // ---------- UNOPENED: parallel over j with chunks (mutates only its own entries)
+            if let (Some(msg_chunk), Some(rnd_chunk)) =
+                (msg_dict_unopened.get(&i), randomness_dict_unopened.get(&i))
+            {
+                let lwe_slice = &mut lwe_vector[i];
+                debug_assert_eq!(lwe_slice.len(), msg_chunk.len());
+                debug_assert_eq!(lwe_slice.len(), rnd_chunk.len());
+                debug_assert_eq!(lwe_slice.len(), key_switch_ct_vector.len());
+
+                let ok = lwe_slice
+                    .par_chunks_mut(chunk)
+                    .zip(msg_chunk.par_chunks(chunk))
+                    .zip(rnd_chunk.par_chunks(chunk))
+                    .zip(key_switch_ct_vector.par_chunks(chunk))
+                    .map_init(
+                        || LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus), // per-thread scratch
+                        |scratch, (((ct_block, m_block), r_block), ks_block)| {
+                            for (((ct, &m), r), ks) in ct_block
+                                .iter_mut()
+                                .zip(m_block.iter())
+                                .zip(r_block.iter())
+                                .zip(ks_block.iter())
+                            {
+                                reset_ct(scratch, output_lwe_size, ciphertext_modulus);
+                                encrypt_lwe_ciphertext_with_public_key_deterministic(
+                                    &server_pk,
+                                    scratch,
+                                    Plaintext(m),
+                                    &r.binary_random_vector,
+                                );
+                                lwe_ciphertext_add_assign(ct, ks);
+                                if ct != scratch {
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .all(|b| b);
+
+                if !ok { flag = false; }
+            } else {
+                flag = false;
+            }
+        }
+    }
+
+    assert!(flag);
+    Ok(())
+}
+
+fn outer_sequential_inner_parallel_verify_v2(
+	lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+	random_set: &Vec<u64>,
+	msg_dict_opened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_opened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	msg_dict_unopened: &HashMap<usize, Vec<u64>>,
+	randomness_dict_unopened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+	key_switch_ct_vector: &Vec<LweCiphertext<Vec<u64>>>,
+	server_pk: &LwePublicKey<Vec<u64>>,
+	output_lwe_size: LweSize,
+	ciphertext_modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>>  {
+    let mut flag = true;
+    let chunk = 1; // tune: try 32/64/128
+
+    for i in 0..lwe_vector.len() {
+        if random_set[i] == 0 {
+            // ---------- OPENED: parallel over j with chunks (read-only compare)
+            if let (Some(msg_chunk), Some(rnd_chunk)) =
+                (msg_dict_opened.get(&i), randomness_dict_opened.get(&i))
+            {
+                let lwe_slice = &lwe_vector[i];
+                debug_assert_eq!(lwe_slice.len(), msg_chunk.len());
+                debug_assert_eq!(lwe_slice.len(), rnd_chunk.len());
+
+                let ok = lwe_slice
+                    .par_chunks(chunk)
+                    .zip(msg_chunk.par_chunks(chunk))
+                    .zip(rnd_chunk.par_chunks(chunk))
+                    .map_init(
+                        || LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus), // per-thread scratch
+                        |scratch, ((ct_block, m_block), r_block)| {
+                            // verify this block; return true if all good
+                            for ((ct, &m), r) in ct_block.iter().zip(m_block.iter()).zip(r_block.iter()) {
+                                reset_ct(scratch, output_lwe_size, ciphertext_modulus);
+                                encrypt_lwe_ciphertext_with_public_key_deterministic(
+                                    &server_pk,
+                                    scratch,
+                                    Plaintext(m),
+                                    &r.binary_random_vector,
+                                );
+                                if ct != scratch {
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .all(|b| b);
+
+                if !ok { flag = false; }
+            } else {
+                flag = false;
+            }
+        } else {
+            // ---------- UNOPENED: parallel over j with chunks (mutates only its own entries)
+            if let (Some(msg_chunk), Some(rnd_chunk)) =
+                (msg_dict_unopened.get(&i), randomness_dict_unopened.get(&i))
+            {
+                let lwe_slice = &mut lwe_vector[i];
+                debug_assert_eq!(lwe_slice.len(), msg_chunk.len());
+                debug_assert_eq!(lwe_slice.len(), rnd_chunk.len());
+                debug_assert_eq!(lwe_slice.len(), key_switch_ct_vector.len());
+
+                let ok = lwe_slice
+                    .par_chunks_mut(chunk)
+                    .zip(msg_chunk.par_chunks(chunk))
+                    .zip(rnd_chunk.par_chunks(chunk))
+                    .zip(key_switch_ct_vector.par_chunks(chunk))
+                    .map_init(
+                        || LweCiphertext::new(0u64, output_lwe_size, ciphertext_modulus), // per-thread scratch
+                        |scratch, (((ct_block, m_block), r_block), ks_block)| {
+                            for (((ct, &m), r), ks) in ct_block
+                                .iter_mut()
+                                .zip(m_block.iter())
+                                .zip(r_block.iter())
+                                .zip(ks_block.iter())
+                            {
+                                reset_ct(scratch, output_lwe_size, ciphertext_modulus);
+                                encrypt_lwe_ciphertext_with_public_key_deterministic(
+                                    &server_pk,
+                                    scratch,
+                                    Plaintext(m),
+                                    &r.binary_random_vector,
+                                );
+                                lwe_ciphertext_add_assign(ct, ks);
+                                if ct != scratch {
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .all(|b| b);
+
+                if !ok { flag = false; }
+            } else {
+                flag = false;
+            }
+        }
+    }
+
+    assert!(flag);
+    Ok(())
+}
+
+struct Work<'a> {
+    i: usize,
+    j: usize,
+    kind: u8, // 0=open, 1=unopen
+    m: u64,
+    rnd: &'a PublicKeyRandomVectors<u64>,
+}
+
+fn verify_two_phase(
+    lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+    random_set: &Vec<u64>,
+    msg_open: &HashMap<usize, Vec<u64>>,
+    rnd_open: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+    msg_unopen: &HashMap<usize, Vec<u64>>,
+    rnd_unopen: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+    ks_vec: &Vec<LweCiphertext<Vec<u64>>>,
+    server_pk: &LwePublicKey<Vec<u64>>,
+    output_lwe_size: LweSize,
+    modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+
+    // Phase 0: build the worklist (flatten all i,j)
+    let mut jobs: Vec<Work> = Vec::new();
+    for i in 0..lwe_vector.len() {
+        if random_set[i] == 0 {
+            if let (Some(ms), Some(rnds)) = (msg_open.get(&i), rnd_open.get(&i)) {
+                for j in 0..ms.len() {
+                    jobs.push(Work { i, j, kind: 0, m: ms[j], rnd: &rnds[j] });
+                }
+            } else { return Err("missing opened chunks".into()); }
+        } else {
+            if let (Some(ms), Some(rnds)) = (msg_unopen.get(&i), rnd_unopen.get(&i)) {
+                for j in 0..ms.len() {
+                    jobs.push(Work { i, j, kind: 1, m: ms[j], rnd: &rnds[j] });
+                }
+            } else { return Err("missing unopened chunks".into()); }
+        }
+    }
+
+    // Phase 1: parallel deterministic encryption for all jobs
+    // Tip: try RAYON_NUM_THREADS=3 and =4
+    let expected: Vec<(usize, usize, u8, LweCiphertext<Vec<u64>>)> =
+        jobs.par_iter()
+            .map_init(
+                || LweCiphertext::new(0u64, output_lwe_size, modulus), // per-thread scratch buffer
+                |scratch, w| {
+                    // reuse scratch capacity; if you have a clear() API, use it here
+                    *scratch = LweCiphertext::new(0u64, output_lwe_size, modulus);
+                    encrypt_lwe_ciphertext_with_public_key_deterministic(
+                        server_pk,
+                        scratch,
+                        Plaintext(w.m),
+                        &w.rnd.binary_random_vector,
+                    );
+                    (w.i, w.j, w.kind, scratch.clone())
+                }
+            )
+            .collect();
+
+    // Phase 2: serial application of KS + comparison (cheap)
+    let mut all_ok = true;
+    for (i, j, kind, exp) in expected {
+        if kind == 0 {
+            let ct = &lwe_vector[i][j];
+            if ct != &exp { all_ok = false; break; }
+        } else {
+            let ct = &mut lwe_vector[i][j];
+            lwe_ciphertext_add_assign(ct, &ks_vec[j]);
+            if ct != &exp { all_ok = false; break; }
+        }
+    }
+
+    assert!(all_ok);
+    Ok(())
+}
+
+// helper to build a PlaintextList from a slice of u64
+#[inline]
+fn make_plaintext_list<'a>(msgs: &'a [u64]) -> PlaintextList<&'a [u64]> {
+    // If you have a concrete ctor, use it. Many tfhe-rs versions allow:
+    // PlaintextList::from_container(msgs)
+    PlaintextList::from_container(msgs)
+}
+
+pub fn verify_with_batched_encrypt(
+    lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+    random_set: &Vec<u64>,
+    msg_dict_opened: &HashMap<usize, Vec<u64>>,
+    randomness_dict_opened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+    msg_dict_unopened: &HashMap<usize, Vec<u64>>,
+    randomness_dict_unopened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+    key_switch_ct_vector: &Vec<LweCiphertext<Vec<u64>>>, // same across i
+    server_pk: &LwePublicKey<Vec<u64>>,
+    output_lwe_size: LweSize,
+    ciphertext_modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+
+    let n = lwe_vector.len();
+    let mut ok = true;
+
+    for i in 0..n {
+        if random_set[i] == 0 {
+            // ---------------- OPENED ----------------
+            let (msgs, rnds) = match (msg_dict_opened.get(&i), randomness_dict_opened.get(&i)) {
+                (Some(m), Some(r)) => (m, r),
+                _ => { ok = false; break; }
+            };
+            debug_assert_eq!(msgs.len(), rnds.len());
+            debug_assert_eq!(msgs.len(), lwe_vector[i].len());
+
+            // 1) encoded plaintext list for this i
+            let encoded = make_plaintext_list(msgs.as_slice());
+
+            // 2) output list for expected ciphertexts of this i
+            let mut expected = LweCiphertextList::new(
+                0u64,
+                output_lwe_size,
+                LweCiphertextCount(msgs.len()),
+                ciphertext_modulus,
+            );
+
+            // 3) batched, internally-parallel deterministic encrypt
+            par_encrypt_lwe_ciphertext_list_with_public_key_deterministic(
+                server_pk,
+                &mut expected,
+                &encoded,
+                rnds, // &Vec<PublicKeyRandomVectors<u64>> for this i
+            );
+
+            // 4) compare each j
+            //    expected[j] vs lwe_vector[i][j]
+			// after you’ve filled `expected` with par_encrypt_* for this i:
+			let ok = lwe_vector[i]
+				.iter()                 // &LweCiphertext<Vec<u64>>
+				.zip(expected.iter())   // LweCiphertext<&[u64]> views
+				.all(|(ct, exp)| ct.as_ref() == exp.as_ref());
+			if !ok { break; }
+
+        } else {
+            // --------------- UNOPENED ---------------
+            let (msgs, rnds) = match (msg_dict_unopened.get(&i), randomness_dict_unopened.get(&i)) {
+                (Some(m), Some(r)) => (m, r),
+                _ => { ok = false; break; }
+            };
+            debug_assert_eq!(msgs.len(), rnds.len());
+            debug_assert_eq!(msgs.len(), lwe_vector[i].len());
+            debug_assert_eq!(msgs.len(), key_switch_ct_vector.len());
+
+            let encoded = make_plaintext_list(msgs.as_slice());
+            let mut expected = LweCiphertextList::new(
+                0u64,
+                output_lwe_size,
+                LweCiphertextCount(msgs.len()),
+                ciphertext_modulus,
+            );
+
+            par_encrypt_lwe_ciphertext_list_with_public_key_deterministic(
+                server_pk,
+                &mut expected,
+                &encoded,
+                rnds,
+            );
+
+            // Apply KS to in-place ciphertexts, then compare to expected
+        	let ok = lwe_vector[i]
+				.iter_mut()                       // &mut LweCiphertext<Vec<u64>>
+				.zip(expected.iter())             // LweCiphertext<&[u64]>
+				.zip(key_switch_ct_vector.iter()) // &LweCiphertext<...>
+				.all(|((ct, exp), ks)| {
+					lwe_ciphertext_add_assign(ct, ks);
+					ct.as_ref() == exp.as_ref()
+				});
+            if !ok { break; }
+        }
+    }
+
+    assert!(ok);
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+enum Kind { Open, Unopen }
+
+struct MapEntry<'a> {
+    i: usize,
+    j: usize,                     // j within row i
+    kind: Kind,
+    m: u64,
+    rnd: &'a PublicKeyRandomVectors<u64>,
+}
+
+pub fn verify_one_big_batch(
+    lwe_vector: &mut Vec<Vec<LweCiphertext<Vec<u64>>>>,
+    random_set: &Vec<u64>,
+    msg_dict_opened: &HashMap<usize, Vec<u64>>,
+    randomness_dict_opened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+    msg_dict_unopened: &HashMap<usize, Vec<u64>>,
+    randomness_dict_unopened: &HashMap<usize, Vec<PublicKeyRandomVectors<u64>>>,
+    key_switch_ct_vector: &Vec<LweCiphertext<Vec<u64>>>,
+    server_pk: &LwePublicKey<Vec<u64>>,
+    output_lwe_size: LweSize,
+    ciphertext_modulus: CiphertextModulus<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+
+    // ---------- Phase 0: Build a flattened worklist ----------
+    let mut map: Vec<MapEntry> = Vec::new();
+    map.reserve(
+        lwe_vector.iter().map(|row| row.len()).sum::<usize>()
+    );
+
+    for i in 0..lwe_vector.len() {
+        if random_set[i] == 0 {
+            let (msgs, rnds) = match (msg_dict_opened.get(&i), randomness_dict_opened.get(&i)) {
+                (Some(m), Some(r)) => (m, r),
+                _ => return Err("missing opened msgs/randomness".into()),
+            };
+            debug_assert_eq!(msgs.len(), rnds.len());
+            debug_assert_eq!(msgs.len(), lwe_vector[i].len());
+
+            for j in 0..msgs.len() {
+                map.push(MapEntry { i, j, kind: Kind::Open, m: msgs[j], rnd: &rnds[j] });
+            }
+        } else {
+            let (msgs, rnds) = match (msg_dict_unopened.get(&i), randomness_dict_unopened.get(&i)) {
+                (Some(m), Some(r)) => (m, r),
+                _ => return Err("missing unopened msgs/randomness".into()),
+            };
+            debug_assert_eq!(msgs.len(), rnds.len());
+            debug_assert_eq!(msgs.len(), lwe_vector[i].len());
+            debug_assert_eq!(msgs.len(), key_switch_ct_vector.len());
+
+            for j in 0..msgs.len() {
+                map.push(MapEntry { i, j, kind: Kind::Unopen, m: msgs[j], rnd: &rnds[j] });
+            }
+        }
+    }
+
+    // Flatten messages and randomness in the same order as `map`
+    let msgs_all: Vec<u64> = map.iter().map(|e| e.m).collect();
+    let rnds_all: Vec<&PublicKeyRandomVectors<u64>> = map.iter().map(|e| e.rnd).collect();
+
+    // Make a PlaintextList view over msgs_all.
+    // If your API wants an owned container, adjust accordingly.
+    let encoded = PlaintextList::from_container(msgs_all.as_slice());
+
+    // Output list sized for ALL entries
+    let ct_count = LweCiphertextCount(map.len());
+    let mut expected_all = LweCiphertextList::new(
+        0u64,
+        output_lwe_size,
+        ct_count,
+        ciphertext_modulus,
+    );
+
+    // ---------- Phase 1: ONE batched, internally-parallel encrypt ----------
+    //
+    // IMPORTANT: Set a sane global Rayon thread count for the library’s internal parallelism
+    // in your process environment when running:
+    //   RAYON_NUM_THREADS=3  (often best on M2)
+    // or try 4.
+    //
+    par_encrypt_lwe_ciphertext_list_with_public_key_deterministic(
+        server_pk,
+        &mut expected_all,
+        &encoded,
+        // par_* takes &Vec<...>; we have Vec<&...>. If your function needs owned Vec,
+        // build a Vec<PublicKeyRandomVectors<u64>> by cloning just the lightweight outer struct.
+        // Many TFHE impls only read inner slices, so cloning is cheap. If not, adapt this:
+        &rnds_all.iter().map(|r| (*r).clone()).collect::<Vec<_>>(),
+    );
+
+    // Access expected_all as an iterator of views in the SAME order as `map`
+    let mut ok = true;
+    for (k, exp_view) in expected_all.iter().enumerate() {
+        let e = &map[k];
+        match e.kind {
+            Kind::Open => {
+                let ct_ref = &lwe_vector[e.i][e.j];
+                if ct_ref.as_ref() != exp_view.as_ref() {
+                    ok = false; break;
+                }
+            }
+            Kind::Unopen => {
+                let ct_mut = &mut lwe_vector[e.i][e.j];
+                let ks = &key_switch_ct_vector[e.j];
+                lwe_ciphertext_add_assign(ct_mut, ks);
+                if ct_mut.as_ref() != exp_view.as_ref() {
+                    ok = false; break;
+                }
+            }
+        }
+    }
+
+    assert!(ok);
+    Ok(())
+}
+
+fn main() {
+	let args: Vec<String> = std::env::args().collect();
+	let argument = &args[1];
+    // for argument in std::env::args() {
+    if argument == "sk_lwe_enc" {
+        println!("Testing encrypt_lwe_ciphertext");
+        test_sk_lwe_enc();
+        println!();
+    }
+    if argument == "sk_lwe_enc_det" {
+        println!("Testing encrypt_lwe_ciphertext_ret_noise");
+        test_sk_lwe_enc_det();
+        println!();
+    }
+    if argument == "sk_lwe_add" {
+        println!("Testing sk LWE hommorphic addition");
+        test_sk_lwe_add();
+        println!();
+    }
+    if argument == "sk_lwe_mult_const" {
+        println!("Testing sk LWE hommorphic multiplication with constant");
+        test_sk_lwe_mult_const();
+        println!();
+    }
+    if argument == "pk_lwe_enc" {
+        println!("Testing encrypt_lwe_ciphertext_with_public_key");
+        test_pk_lwe_enc();
+        println!();
+    }
+    if argument == "pk_lwe_enc_det" {
+        println!("Testing encrypt_lwe_ciphertext_with_public_key_ret_mask");
+        test_pk_lwe_enc_det();
+        println!();
+    }
+    if argument == "pk_lwe_add" {
+        println!("Testing pk hommorphic addition");
+        test_pk_lwe_add();
+        println!();
+    }
+    if argument == "pk_lwe_mult_const" {
+        println!("Testing pk hommorphic multiplication with constant");
+        test_pk_lwe_mult_const();
+        println!();
+    }
+    if argument == "sk_glwe_enc" {
+        println!("Testing encrypt_glwe_ciphertext");
+        test_sk_glwe_enc();
+        println!();
+    }
+    if argument == "sk_glwe_enc_det" {
+        println!("Testing encrypt_glwe_ciphertext_ret_noise");
+        test_sk_glwe_enc_det();
+        println!();
+    }
+    if argument == "sk_glwe_add" {
+        println!("Testing sk GLWE hommorphic addition");
+        test_sk_glwe_add();
+        println!();
+    }
+    if argument == "sk_glwe_mult_const" {
+        println!("Testing sk GLWE hommorphic multiplication with constant");
+        test_sk_glwe_mult_const();
+        println!();
+    }
+    if argument == "sk_ggsw_enc" {
+        println!("Testing encrypt_constant_seeded_ggsw_ciphertext");
+        test_sk_ggsw_enc();
+        println!();
+    }
+    if argument == "sk_ggsw_enc_det" {
+        println!("Testing encrypt_constant_seeded_ggsw_ciphertext");
+        test_sk_ggsw_enc_det();
+        println!();
+    }
+    if argument == "sk_ggsw_par_enc" {
+        println!("Testing par_encrypt_constant_seeded_ggsw_ciphertext");
+        test_sk_ggsw_par_enc();
+        println!();
+    }
+    if argument == "sk_ggsw_par_enc_det" {
+        println!("Testing par_encrypt_constant_seeded_ggsw_ciphertext");
+        test_sk_ggsw_par_enc_det();
+        println!();
+    }
+    if argument == "blind_rotate" {
+        println!("Testing blind rotation");
+        test_blind_rotate();
+        println!();
+    }
+    if argument == "blind_rotate_det" {
+        println!("Testing blind rotation deterministic");
+        test_blind_rotate_det();
+        println!();
+    }
+    if argument == "sk_key_switch" {
+        println!("Testing sk key switching");
+        test_sk_key_switch();
+        println!();
+    }
+    if argument == "sk_key_switch_det" {
+        println!("Testing sk key switching deterministic");
+        test_sk_key_switch_det();
+        println!();
+    }
+    if argument == "pk_key_switch" {
+        println!("Testing pk key switching");
+        let value1 = args[2].parse::<u64>().expect("Argument 1 must be a valid unsigned integer");
+        let value2 = args[3].parse::<u64>().expect("Argument 2 must be a valid unsigned integer");
+        test_pk_key_switch(value1, value2);
+        println!();
+    }
+    if argument == "pk_key_switch_det" {
+        println!("Testing pk key switching");
+        // let value1 = args[2].parse::<u64>().expect("Argument 1 must be a valid unsigned integer");
+        // let value2 = args[3].parse::<u64>().expect("Argument 2 must be a valid unsigned integer");
+        // test_pk_key_switch(value1, value2);
+        test_pk_key_switch_det();
+        println!();
+    }
+    if argument == "sk_pbs" {
+        println!("Testing sk programmable bootstrapping");
+        let value = args[2].parse::<u64>().expect("Argument must be a valid unsigned integer");
+        test_sk_pbs(value);
+        println!();
+    }
+    if argument == "sk_pbs_full" {
+        println!("Testing sk programmable bootstrapping fully: blind rotate, sample extract, key switch");
+        test_sk_pbs_full();
+        println!();
+    }
+    if argument == "sk_pbs_full_det" {
+        println!("Testing sk deterministic programmable bootstrapping fully: blind rotate, sample extract, key switch");
+        test_sk_pbs_full_det();
+        println!();
+    }
+    if argument == "sk_pbs_det" {
+        println!("Testing sk programmable bootstrapping deterministic");
+        test_sk_pbs_det();
+        println!();
+    }
+    if argument == "pk_pbs_full" {
+        println!("Testing pk programmable bootstrapping");
+        test_pk_pbs_full();
+        println!();
+    }
+    if argument == "pk_pbs_full_det" {
+        println!("Testing pk programmable bootstrapping deterministic");
+        test_pk_pbs_full_det();
+        println!();
+    }
+    if argument == "save_on_file_keygen" {
+        println!("Testing generating and saving keys on file");
+        let client_key_path = &args[2];
+        let server_key_path = &args[3];
+        let output_key_path = &args[4];
+        let ksk_mask_vector_path = &args[5];
+        let ksk_msg_vector_path = &args[6];
+        let server_pk_path = &args[7];
+        test_save_on_file_keygen(client_key_path, server_key_path, output_key_path, ksk_mask_vector_path, ksk_msg_vector_path, server_pk_path);
+        println!();
+    }
+    if argument == "save_on_file_partial_keygen" {
+        println!("Testing generating partial keys and saving keys on file");
+        let client_key_path = &args[2];
+        let server_key_path = &args[3];
+        let output_key_path = &args[4];
+        let ksk_mask_vector_path = &args[5];
+        let ksk_msg_vector_path = &args[6];
+        let server_pk_path = &args[7];
+        let concrete_key_path = &args[8];
+        test_save_on_file_partial_keygen(client_key_path, server_key_path, output_key_path, ksk_mask_vector_path, ksk_msg_vector_path, server_pk_path, concrete_key_path);
+        println!();
+    }
+    if argument == "save_on_file_encrypt" {
+        println!("Testing saving ciphertext on file");
+        // let value : &u8 = &args[2].parse::<u8>().expect("Argument must be a valid unsigned integer");
+        let value : &u64 = &args[2].parse::<u64>().expect("Argument must be a valid unsigned integer");
+        let client_key_path = &args[3];
+        let ciphertext_path = &args[4];
+        test_save_on_file_encrypt(*value, client_key_path, ciphertext_path);
+        println!();
+    }
+    if argument == "load_from_file_decrypt" {
+        println!("Testing loading ciphertext from file and decrpytion");
+        let client_key_path = &args[2];
+        let ciphertext_path = &args[3];
+        test_load_from_file_decrypt(client_key_path, ciphertext_path);
+        println!();
+    }
+    if argument == "load_from_file_decrypt_unwrapped" {
+        println!("Testing loading ciphertext from file and decryption unwrapped");
+        let client_key_path = &args[2];
+        let ciphertext_path = &args[3];
+        test_load_from_file_decrypt_unwrapped::<u64>(client_key_path, ciphertext_path);
+        println!();
+    }
+    if argument == "load_from_file_recrypt" {
+        println!("Testing loading ciphertext from file and recryption");
+        let server_key_path = &args[2];
+        let ksk_mask_vector_path = &args[3];
+        let ksk_msg_vector_path = &args[4];
+        let server_pk_path = &args[5];
+        let ciphertext_path = &args[6];
+        test_load_from_file_recrypt(server_key_path, ksk_mask_vector_path, ksk_msg_vector_path, server_pk_path, ciphertext_path);
+        println!();
+    }
+    if argument == "fhe_nizk" {
+        println!("Running NIZK prover and verifier for FHE part of FAS protocol");
+        let server_key_path = &args[2];
+        let ksk_mask_vector_path = &args[3];
+        let ksk_msg_vector_path = &args[4];
+        let server_pk_path = &args[5];
+        let ciphertext_path = &args[6];
+        let random_messages_path = &args[7];
+        let random_set_path = &args[8];
+        fhe_nizk(server_key_path, ksk_mask_vector_path, ksk_msg_vector_path, server_pk_path, ciphertext_path, random_messages_path, random_set_path);
+        println!();
+    }
+
+    // }
+}

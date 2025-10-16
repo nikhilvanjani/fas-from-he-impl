@@ -1,0 +1,25 @@
+>>>>>> import sys
+>>>>>> import trace
+       
+       # create a Trace object, telling it what to ignore, and whether to
+       # do tracing or line-counting or both.
+>>>>>> tracer = trace.Trace(
+>>>>>>     ignoredirs=[sys.prefix, sys.exec_prefix],
+>>>>>>     trace=1,
+>>>>>>     count=1)
+       
+>>>>>> def add(a, b):
+    1:     return a + b
+>>>>>> def main():
+    1:     a = 2
+    1:     b = 3
+    1:     res = add(a, b)
+    1:     print('a = {}, b = {}, res = {}'.format(a, b, res))
+       
+       # run the new command using the given tracer
+>>>>>> tracer.runfunc(main)
+       
+       # make a report, placing output in the current directory
+>>>>>> r = tracer.results()
+>>>>>> r.write_results(show_missing=True, coverdir=".")
+       

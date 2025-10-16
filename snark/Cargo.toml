@@ -1,0 +1,25 @@
+[package]
+name = "snark"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ark-ff = "0.4"
+ark-bls12-377 = "0.4"
+ark-snark = "0.4"
+ark-groth16 = "0.4"
+ark-std = "0.4"
+ark-relations = "0.4"
+ark-ec = "0.4"
+ark-secp256k1 = "0.4"
+rand = "0.8"
+sha2 = { version = "0.10", default-features = false }
+tracing = { version = "0.1", default-features = false, features = [ "attributes" ] }
+tracing-subscriber = { version = "0.2" }
+num-bigint = "0.4"
+# malloc_count = "0.1"
+ark-r1cs-std = { version = "^0.4.0", default-features = false }
+ark-crypto-primitives = { version = "0.4", features = ["crh", "std", "r1cs"] }
+
+[profile.release]
+debug = true

@@ -1,0 +1,6 @@
+[submodule "fhe/concreteml"]
+	path = fhe/zama_concrete_ml
+	url = git@github.com:nikhilvanjani/concrete-ml.git
+[submodule "fhe/zama_tfhe_rs"]
+	path = fhe/zama_tfhe_rs
+	url = git@github.com:nikhilvanjani/tfhe-rs.git

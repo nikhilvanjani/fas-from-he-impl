@@ -1,0 +1,7 @@
+__pycache__/*
+*.txt
+*.bk
+*.pkl
+*.code-workspace
+**/*.DS_Store
+.DS_Store
