@@ -26,8 +26,8 @@ In more detail,
         ```
 2. Clone the project and load submodules: 
     ```sh
-    git clone git@github.com:nikhilvanjani/fas-impl-internal.git
-    cd fas-impl-internal
+    git clone git@github.com:nikhilvanjani/fas-from-he-impl.git
+    cd fas-from-he-impl
     git submodule update --init --recursive
     ```
 3. Install dependencies:
